@@ -11,9 +11,10 @@ Trash. Your code, your branches and your commits stay.
 
 ## The app
 
-Every tile is a folder, as big as the space it takes. A bright tile is picked. Click tiles, a whole kind, or
-**Select all**; or drag along the ruler to pick everything nobody used for a week, a month, a year. Then they
-drop into the Trash.
+Every tile is a folder, as big as the space it takes. Drag along the ruler to pick everything nobody used for
+a week, a month, a year: the map shows those, and nothing more recent. Click a tile to leave it out. Anything
+newer waits in the list beside it, where you can pick it by hand, a whole kind at a time, or with **Select
+all**. Then they drop into the Trash.
 
 **Put back** undoes the move, every folder in its place. **Free the space now** deletes what worktrash
 moved, and nothing else in your Trash.

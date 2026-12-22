@@ -178,9 +178,15 @@ impl Ui {
         STOPS[self.stop].0 * DAY_MS
     }
 
-    /// Whether it's on the map: on disk, and free to go.
-    fn on_map(e: &Entry) -> bool {
-        e.at != At::Trash && e.item.can != Can::Stay
+    /// Whether it's on the map: unused for as long as the ruler says, or picked by hand. One that was
+    /// clicked off stays, so it can be clicked on again. What's more recent is only in the list.
+    fn on_map(&self, e: &Entry) -> bool {
+        let old = e.item.can == Can::Go && e.item.unused_for(self.now, self.old_ms());
+        match e.at {
+            At::Trash => false,
+            At::Falling(_) => true,
+            At::Disk => e.item.can != Can::Stay && (e.picked || old),
+        }
     }
 
     fn here(e: &Entry) -> bool {
@@ -245,10 +251,19 @@ impl Ui {
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
-    pub fn of_kind(&self, k: Kind) -> (usize, u64) {
+    /// What the map shows of a kind.
+    pub fn shown(&self, k: Kind) -> (usize, u64) {
         self.all
             .iter()
-            .filter(|e| Self::here(e) && e.item.kind == k)
+            .filter(|e| Self::here(e) && self.on_map(e) && e.item.kind == k)
+            .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
+    }
+
+    /// What could go but is more recent than the ruler, so it's in the list and not on the map.
+    pub fn recent(&self) -> (usize, u64) {
+        self.all
+            .iter()
+            .filter(|e| Self::here(e) && !self.on_map(e))
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
@@ -284,7 +299,7 @@ impl Ui {
             .into_iter()
             .map(|k| {
                 let of: Vec<usize> = (0..self.all.len())
-                    .filter(|&n| Self::on_map(&self.all[n]) && self.all[n].item.kind == k)
+                    .filter(|&n| self.on_map(&self.all[n]) && self.all[n].item.kind == k)
                     .collect();
                 let sum = of.iter().map(|&n| self.all[n].item.bytes as f64).sum();
                 (k, of, sum)

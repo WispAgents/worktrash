@@ -8,7 +8,7 @@ worktrash now finds more than worktrees, lets you pick, and comes with a Mac app
   Gradle, .NET, Elixir, Zig, Unity and more, in twenty-odd languages and tools. A folder counts only beside
   the file that remakes it, and never when git tracks something in it.
 - **Worktrash.app**: a map of your disk where every folder is as big as the space it takes. Pick tiles, a
-  whole kind or everything; drag the ruler to pick by age; put it all back with one click. Apple silicon,
+  whole kind or everything; drag the ruler to pick by age, and the map shows only that; put it all back with one click. Apple silicon,
   macOS 13 or later.
 - **A picker in the terminal**: `worktrash` alone now opens it. Space picks one, `a` picks all, `/` finds.
 - **The Trash instead of deleting**: what you remove goes to the Trash. `--delete` deletes for good.

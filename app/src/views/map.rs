@@ -22,8 +22,12 @@ pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
     let mut r = row().gap(if roomy { 20.0 } else { 14.0 }).items_center();
     for k in Kind::ALL {
         let of = s.listed(Some(k));
-        let (n, bytes) = s.of_kind(k);
-        if n == 0 {
+        let (_, bytes) = s.shown(k);
+        if !s
+            .all
+            .iter()
+            .any(|e| e.at == At::Disk && e.item.can != Can::Stay && e.item.kind == k)
+        {
             continue;
         }
         r = r.child(
@@ -39,7 +43,7 @@ pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
                 })
                 .child(checkbox(mark(s, &of), look.kind(k), look.on_kind(k), look))
                 .child(text(k.title()).font(body(13.0, 600.0)).color(look.ink))
-                .child(if roomy {
+                .child(if roomy && bytes > 0 {
                     text(size::human(bytes))
                         .font(body(13.0, 400.0))
                         .color(look.dim())
@@ -68,6 +72,10 @@ fn empty(s: &Ui, look: &Look) -> El {
         Phase::Scanning => (
             "Looking through your folders",
             format!("{} read so far", thousands(s.read)),
+        ),
+        _ if s.recent().0 > 0 => (
+            "Nothing here is that old",
+            "Drag the ruler to the left to see what's more recent.".into(),
         ),
         _ => (
             "Nothing left to throw away",
@@ -309,12 +317,24 @@ pub fn ruler(s: &Ui, look: &Look, w: f32) -> El {
         .pt(12.0)
         .gap(6.0)
         .child(
-            text(format!(
-                "Picks what nobody used for {} or more",
-                STOPS[s.stop].1
-            ))
-            .font(body(12.5, 600.0))
-            .color(look.ink),
+            row()
+                .w_full()
+                .px(1.5)
+                .child(
+                    text(format!("Unused for {} or more", STOPS[s.stop].1))
+                        .font(body(12.5, 600.0))
+                        .color(look.ink),
+                )
+                .child(spacer())
+                .child(match s.recent() {
+                    (0, _) => el(),
+                    (n, bytes) => text(format!(
+                        "{n} more recent in the list, {}",
+                        size::human(bytes)
+                    ))
+                    .font(body(12.5, 400.0))
+                    .color(look.dim()),
+                }),
         )
         .child(
             col()

@@ -99,7 +99,7 @@ fn a_kind_and_a_tile_switch_only_themselves() {
         .map(|e| e.item.kind)
         .collect();
     assert_eq!(kinds, [Kind::Cache; 4]);
-    click(&mut rt, "tile-/Users/you/code/orbit/target");
+    click(&mut rt, "tile-/Users/you/code/engine/target");
     assert_eq!(rt.state.picked().0, 5);
 }
 
@@ -157,7 +157,48 @@ fn what_holds_work_says_why_and_is_never_on_the_map() {
             .iter()
             .all(|&n| rt.state.all[n].item.can != Can::Stay)
     );
-    assert_eq!(on_map.len(), 33, "and everything else is");
+    assert_eq!(on_map.len(), 24, "and everything old enough is");
+}
+
+#[test]
+fn the_map_shows_what_the_ruler_picks_and_nothing_more_recent() {
+    let mut rt = demo_window();
+    let (orbit, engine) = (
+        "tile-/Users/you/code/orbit/target",  // 12 days
+        "tile-/Users/you/code/engine/target", // 41 days
+    );
+    let sees = |rt: &mut Runtime<Ui>, key: &str| {
+        // Leaving tiles shrink away first.
+        for n in 0..90 {
+            redraw(rt);
+            rt.frame(f64::from(n) / 60.0);
+        }
+        rt.find(key).is_some()
+    };
+    assert!(sees(&mut rt, engine) && !sees(&mut rt, orbit));
+    assert_eq!(rt.state.recent().0, 9);
+
+    // Clicked off, it stays to be clicked on again.
+    click(&mut rt, engine);
+    assert_eq!(rt.state.picked().0, 23);
+    assert!(sees(&mut rt, engine));
+
+    rt.state.set_stop(2);
+    assert!(sees(&mut rt, orbit), "a week lets it in");
+    rt.state.set_stop(5);
+    assert!(!sees(&mut rt, engine) && !sees(&mut rt, orbit));
+
+    // Picked in the list, a recent one joins the map: what will go is always in sight.
+    let n = rt
+        .state
+        .all
+        .iter()
+        .position(|e| e.key.ends_with("orbit/target"));
+    rt.state.toggle(n.expect("orbit"));
+    assert!(sees(&mut rt, orbit));
+
+    rt.state.set_stop(8);
+    assert!(rt.state.tiles(800.0, 600.0).is_empty());
 }
 
 #[test]

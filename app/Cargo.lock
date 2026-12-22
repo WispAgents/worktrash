@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "worktrash"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossterm",
  "objc2-foundation",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "worktrash-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rune",
  "rune-kit-core",

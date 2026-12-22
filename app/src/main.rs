@@ -82,6 +82,7 @@ fn main() {
             ("demo", demo::fill),
             ("scanning", demo::scanning),
             ("done", demo::done),
+            ("busy", demo::busy),
         ],
         ..AppSpec::new(
             "Worktrash",

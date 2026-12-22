@@ -1,6 +1,6 @@
 [package]
 name = "worktrash"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Find what your work left on disk and can be made again: finished git worktrees, node_modules, old builds and caches. Pick, and send it to the Trash."

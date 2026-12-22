@@ -88,3 +88,28 @@ fn a_folder_used_since_the_scan_stays() {
     assert!(r.items[0].path.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn many_of_one_name_can_go_at_once() {
+    let root = std::env::temp_dir().join(format!("worktrash-undo-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // SAFETY: every test in this file sets the same variable to the same folder.
+    unsafe { std::env::set_var("WORKTRASH_TRASH_DIR", bin()) };
+    let all: Vec<PathBuf> = (0..200)
+        .map(|n| root.join(format!("{n}/node_modules")))
+        .collect();
+    for (n, p) in all.iter().enumerate() {
+        std::fs::create_dir_all(p).expect("dirs");
+        std::fs::write(p.join("which"), n.to_string()).expect("write");
+    }
+    let gone = worktrash::par_map(&all, |p| trash::put(p));
+    for (n, t) in gone.into_iter().enumerate() {
+        let t = t.expect("goes");
+        trash::put_back(&t).expect("comes back");
+        assert_eq!(
+            std::fs::read_to_string(t.from.join("which")).expect("whole"),
+            n.to_string()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

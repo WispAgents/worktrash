@@ -49,14 +49,30 @@ fn move_into(path: &Path, dir: &Path) -> Result<PathBuf, String> {
         .ok_or("it has no name")?
         .to_string_lossy()
         .into_owned();
-    let to = (1..10_000)
-        .map(|n| match n {
+    // Making the folder claims the name: of two moves at once, only one can.
+    let mut to = None;
+    for n in 1..10_000 {
+        let p = match n {
             1 => dir.join(&name),
             n => dir.join(format!("{name} {n}")),
-        })
-        .find(|p| std::fs::symlink_metadata(p).is_err())
-        .ok_or("the Trash is full of that name")?;
-    std::fs::rename(path, &to).map_err(|e| e.to_string())?;
+        };
+        match std::fs::create_dir(&p) {
+            Ok(()) => {
+                to = Some(p);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let to = to.ok_or("the Trash is full of that name")?;
+    // Windows doesn't move a folder over an empty one, as the others do.
+    #[cfg(windows)]
+    std::fs::remove_dir(&to).map_err(|e| e.to_string())?;
+    std::fs::rename(path, &to).map_err(|e| {
+        let _ = std::fs::remove_dir(&to);
+        e.to_string()
+    })?;
     Ok(to)
 }
 

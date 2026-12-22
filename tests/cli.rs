@@ -5,6 +5,8 @@ use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        // Its housekeeping goes on after a commit, and its lock file comes and goes under the tests.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")
@@ -314,7 +316,8 @@ fn age_all(dir: &Path, days: u64) {
         if e.file_type().expect("type").is_dir() {
             age_all(&e.path(), days);
         } else {
-            let f = open_for_times(&e.path()).expect("open");
+            let f = open_for_times(&e.path())
+                .unwrap_or_else(|err| panic!("open {}: {err}", e.path().display()));
             f.set_modified(t).expect("mtime");
         }
     }

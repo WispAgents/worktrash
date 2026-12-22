@@ -269,3 +269,47 @@ fn a_real_folder_goes_to_the_trash_and_comes_back() {
     assert!(modules.join("a.js").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_kind_with_nothing_to_delete_is_off_and_says_why() {
+    let mut s = Ui::new(PathBuf::from("/"));
+    s.wake = Some(Arc::new(|| {}));
+    demo::busy(&mut s);
+    let mut rt = window(s);
+    let before = rt.state.picked();
+    let why = "Nothing to delete: all 11 builds were used in the last 24 hours";
+    assert_eq!(rt.state.nothing(Some(Kind::Build)).as_deref(), Some(why));
+    for key in ["legend-builds", "builds"] {
+        // The list is long: bring its heading into view.
+        rt.state.find.text = if key == "builds" { "target" } else { "" }.into();
+        rt.state.arrange();
+        click(&mut rt, key);
+        assert_eq!(rt.state.picked(), before, "{key} picks nothing");
+    }
+    rt.state.find.text.clear();
+    rt.state.arrange();
+    assert_eq!(rt.state.nothing(Some(Kind::Cache)), None);
+    assert_eq!(rt.state.nothing(None), None, "the other kinds can still go");
+
+    // One picked by hand can be dropped from the top again.
+    let n = rt.state.listed(Some(Kind::Build))[0];
+    rt.state.toggle(n);
+    assert_eq!(rt.state.nothing(Some(Kind::Build)), None);
+    click(&mut rt, "legend-builds");
+    assert_eq!(rt.state.picked(), before);
+}
+
+#[test]
+fn one_folder_in_use_is_not_picked_by_its_kind() {
+    let mut s = Ui::new(PathBuf::from("/"));
+    demo::busy(&mut s);
+    let first = s.all.iter().position(|e| e.item.kind == Kind::Build);
+    let keep = s.all[first.expect("a build")].key.clone();
+    s.all
+        .retain(|e| e.item.kind != Kind::Build || e.key == keep);
+    s.arrange();
+    let mut rt = window(s);
+    let before = rt.state.picked();
+    click(&mut rt, "legend-builds");
+    assert_eq!(rt.state.picked(), before);
+}

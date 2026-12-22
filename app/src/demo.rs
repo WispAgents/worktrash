@@ -358,6 +358,16 @@ pub fn fill(s: &mut Ui) {
     s.add(items("/Users/you", s.now));
 }
 
+/// Every build was used today, so none can go.
+pub fn busy(s: &mut Ui) {
+    fill(s);
+    for e in s.all.iter_mut().filter(|e| e.item.kind == Kind::Build) {
+        e.item.can = Can::InUse;
+        e.item.used_ms = s.now;
+        e.picked = false;
+    }
+}
+
 /// Straight after the move, with everything still able to come back.
 pub fn done(s: &mut Ui) {
     fill(s);

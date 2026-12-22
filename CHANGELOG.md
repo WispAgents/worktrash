@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- **App**: a kind with nothing to delete, such as builds that were all used today, is now greyed out and its
+  tooltip says why. Clicking it used to do nothing, without a word. Same for its heading in the list and Select all.
+- **App**: a kind whose only folder was used today no longer picks it when clicked. Pick it in the list if you mean it.
+
 ## 0.2.0
 
 worktrash now finds more than worktrees, lets you pick, and comes with a Mac app.

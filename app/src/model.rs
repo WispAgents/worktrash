@@ -244,6 +244,27 @@ impl Ui {
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
+    /// Why a click on a kind, or on all, would pick nothing. `None` when there is something to pick or drop.
+    pub fn nothing(&self, kind: Option<Kind>) -> Option<String> {
+        let of = self.listed(kind);
+        if of
+            .iter()
+            .any(|&n| self.all[n].picked || self.all[n].item.can == Can::Go)
+        {
+            return None;
+        }
+        let what = kind.map_or("folders".into(), |k| k.title().to_lowercase());
+        let find = self.find.text.trim();
+        Some(match of.len() {
+            0 if !find.is_empty() => {
+                format!("Nothing to delete: no {what} match \u{201c}{find}\u{201d}")
+            }
+            0 => "Nothing to delete".into(),
+            1 => "Nothing to delete: the only one was used in the last 24 hours".into(),
+            n => format!("Nothing to delete: all {n} {what} were used in the last 24 hours"),
+        })
+    }
+
     pub fn picked(&self) -> (usize, u64) {
         self.all
             .iter()

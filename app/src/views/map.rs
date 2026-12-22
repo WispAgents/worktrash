@@ -11,7 +11,7 @@ use worktrash::{ago, size, tilde};
 
 use crate::model::{At, Entry, Phase, STOPS, Tile, Ui};
 use crate::theme::{Look, body, sign};
-use crate::views::list::{checkbox, mark, thousands};
+use crate::views::list::{switch, switch_box, switch_ink, thousands};
 
 /// Tiles change places and come back on this.
 const MOVE: Spring = Spring::new(0.55, 0.12);
@@ -21,7 +21,7 @@ pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
     let roomy = w > 700.0;
     let mut r = row().gap(if roomy { 20.0 } else { 14.0 }).items_center();
     for k in Kind::ALL {
-        let of = s.listed(Some(k));
+        let kind = Some(k);
         let (_, bytes) = s.shown(k);
         if !s
             .all
@@ -30,19 +30,19 @@ pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
         {
             continue;
         }
+        let name = row()
+            .key(format!("legend-{}", k.id()))
+            .help(format!("Pick all {}", k.title().to_lowercase()));
         r = r.child(
-            row()
-                .key(format!("legend-{}", k.id()))
+            switch(name, s, kind)
                 .gap(7.0)
                 .items_center()
-                .cursor(Cursor::Pointer)
-                .help(format!("Pick all {}", k.title().to_lowercase()))
-                .on_press(move |s: &mut Ui| {
-                    let of = s.listed(Some(k));
-                    s.flip(&of);
-                })
-                .child(checkbox(mark(s, &of), look.kind(k), look.on_kind(k), look))
-                .child(text(k.title()).font(body(13.0, 600.0)).color(look.ink))
+                .child(switch_box(s, look, kind))
+                .child(
+                    text(k.title())
+                        .font(body(13.0, 600.0))
+                        .color(switch_ink(s, look, kind)),
+                )
                 .child(if roomy && bytes > 0 {
                     text(size::human(bytes))
                         .font(body(13.0, 400.0))

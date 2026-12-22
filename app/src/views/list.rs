@@ -39,6 +39,41 @@ pub fn checkbox(m: Mark, fill: Color, ink: Color, look: &Look) -> El {
     }
 }
 
+/// Makes `e` the switch for a kind, or for all. With nothing to pick it is off, and its tooltip says why.
+pub fn switch(e: El, s: &Ui, kind: Option<Kind>) -> El {
+    let e = e.role("checkbox");
+    if let Some(why) = s.nothing(kind) {
+        return e.checked(false).disabled(true).help(why);
+    }
+    e.checked(mark(s, &s.listed(kind)) == Mark::On)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut Ui| {
+            let of = s.listed(kind);
+            s.flip(&of);
+        })
+}
+
+/// The box of a switch, faint when it's off.
+pub fn switch_box(s: &Ui, look: &Look, kind: Option<Kind>) -> El {
+    if s.nothing(kind).is_some() {
+        return el()
+            .size(17.0, 17.0)
+            .radius(4.5)
+            .border(1.5, look.ink.alpha(0.16));
+    }
+    let (fill, ink) = kind.map_or((look.ink, look.panel), |k| (look.kind(k), look.on_kind(k)));
+    checkbox(mark(s, &s.listed(kind)), fill, ink, look)
+}
+
+/// The colour of a switch's words.
+pub fn switch_ink(s: &Ui, look: &Look, kind: Option<Kind>) -> Color {
+    if s.nothing(kind).is_some() {
+        look.ink.alpha(0.42)
+    } else {
+        look.ink
+    }
+}
+
 /// `48,640`
 pub fn thousands(n: usize) -> String {
     let digits = n.to_string();
@@ -88,18 +123,10 @@ pub fn header(s: &Ui, look: &Look) -> El {
                 .items_center()
                 .gap(12.0)
                 .child(
-                    row()
-                        .key("select-all")
+                    switch(row().key("select-all"), s, None)
                         .gap(9.0)
                         .items_center()
-                        .cursor(Cursor::Pointer)
-                        .role("checkbox")
-                        .checked(mark(s, &all) == Mark::On)
-                        .on_press(|s: &mut Ui| {
-                            let all = s.listed(None);
-                            s.flip(&all);
-                        })
-                        .child(checkbox(mark(s, &all), look.ink, look.panel, look))
+                        .child(switch_box(s, look, None))
                         .child(
                             text(if finding {
                                 "Select these"
@@ -107,7 +134,7 @@ pub fn header(s: &Ui, look: &Look) -> El {
                                 "Select all"
                             })
                             .font(body(13.0, 600.0))
-                            .color(look.ink),
+                            .color(switch_ink(s, look, None)),
                         ),
                 )
                 .child(spacer())
@@ -168,23 +195,20 @@ pub fn list(s: &Ui, look: &Look) -> El {
 fn head(s: &Ui, look: &Look, k: Kind) -> El {
     let of = s.listed(Some(k));
     let (n, bytes) = s.picked_in(&of);
-    row()
-        .key(format!("head-{}", k.id()))
+    let kind = Some(k);
+    switch(row().key(format!("head-{}", k.id())), s, kind)
         .w_full()
         .h(44.0)
         .px(20.0)
         .pt(8.0)
         .gap(11.0)
         .items_center()
-        .cursor(Cursor::Pointer)
-        .role("checkbox")
-        .checked(n == of.len())
-        .on_press(move |s: &mut Ui| {
-            let of = s.listed(Some(k));
-            s.flip(&of);
-        })
-        .child(checkbox(mark(s, &of), look.kind(k), look.on_kind(k), look))
-        .child(text(k.title()).font(sign(18.0)).color(look.ink))
+        .child(switch_box(s, look, kind))
+        .child(
+            text(k.title())
+                .font(sign(18.0))
+                .color(switch_ink(s, look, kind)),
+        )
         .child(spacer())
         .child(
             text(if n == 0 {

@@ -255,6 +255,22 @@ pub fn unpushed(common_dir: &Path, branch: &str) -> Option<u32> {
     .ok()
 }
 
+/// Whether git tracks any file under `path` in the checkout `root`. None: git couldn't tell.
+pub fn tracks(root: &Path, path: &Path) -> Option<bool> {
+    let root = root.display().to_string();
+    let path = path.display().to_string();
+    // `:(literal)`: a folder called `[slug]` is a name, not a pattern.
+    let spec = format!(":(literal){path}");
+    git(&["-C", &root, "ls-files", "--", &spec]).map(|o| !o.is_empty())
+}
+
+/// Whether the checkout's ignore rules cover `path`.
+pub fn ignores(root: &Path, path: &Path) -> bool {
+    let root = root.display().to_string();
+    let path = path.display().to_string();
+    git_ok(&["-C", &root, "check-ignore", "-q", "--", &path])
+}
+
 /// Deletes a local branch with `-d` semantics against the default branch (only when nothing is on it alone).
 pub fn delete_branch(common_dir: &Path, branch: &str) -> bool {
     let gd = format!("--git-dir={}", common_dir.display());

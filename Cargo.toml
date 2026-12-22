@@ -1,17 +1,23 @@
 [package]
 name = "worktrash"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Find the git worktrees your coding agents left behind, see how much disk they eat, and remove the merged ones."
+description = "Find what your work left on disk and can be made again: finished git worktrees, node_modules, old builds and caches. Pick, and send it to the Trash."
 license = "MIT"
 repository = "https://github.com/WispAgents/worktrash"
-homepage = "https://github.com/WispAgents/worktrash"
 readme = "README.md"
 keywords = ["git", "worktree", "cleanup", "agents", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+crossterm = "0.29"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
 
 [profile.release]
 lto = true

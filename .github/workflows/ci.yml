@@ -18,3 +18,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -W clippy::pedantic -D warnings
       - run: cargo test
+  app:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

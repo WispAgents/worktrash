@@ -1,0 +1,271 @@
+//! The window driven by clicks, with no window: the made-up folder, and one real folder of our own.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rune::{Env, Runtime};
+use worktrash::rules::Kind;
+use worktrash::sweep::Can;
+
+use crate::model::{Phase, RowRef, Ui};
+use crate::{demo, views, work};
+
+fn window(s: Ui) -> Runtime<Ui> {
+    let mut rt = Runtime::new(s, views::view, (1240.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn demo_window() -> Runtime<Ui> {
+    let mut s = Ui::new(PathBuf::from("/"));
+    s.wake = Some(Arc::new(|| {}));
+    demo::fill(&mut s);
+    window(s)
+}
+
+#[test]
+fn big_counts_read_easily() {
+    use crate::views::thousands;
+    assert_eq!(
+        [7, 640, 48_640, 1_234_567].map(thousands),
+        ["7", "640", "48,640", "1,234,567"]
+    );
+}
+
+/// Draws again after a test changed the state itself.
+fn redraw(rt: &mut Runtime<Ui>) {
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+}
+
+fn click(rt: &mut Runtime<Ui>, key: &str) {
+    redraw(rt);
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+}
+
+/// Listens until `done`, or gives up after five seconds.
+fn wait(s: &mut Ui, done: impl Fn(&Ui) -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut t = 0.0;
+    while !done(s) {
+        assert!(Instant::now() < end, "stuck in {:?}", s.phase);
+        t += 1.0;
+        s.listen(t);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn it_opens_with_a_month_picked_and_the_ruler_changes_that() {
+    let mut rt = demo_window();
+    assert_eq!(rt.state.picked().0, 24);
+    rt.state.set_stop(0);
+    assert_eq!(rt.state.picked().0, 31, "all but the two in use");
+    rt.state.set_stop(8);
+    assert_eq!(rt.state.picked().0, 0);
+}
+
+#[test]
+fn select_all_leaves_what_is_in_use_and_clicks_again_to_none() {
+    let mut rt = demo_window();
+    click(&mut rt, "select-all");
+    assert_eq!(rt.state.picked().0, 31);
+    assert!(
+        rt.state
+            .all
+            .iter()
+            .filter(|e| e.picked)
+            .all(|e| e.item.can == Can::Go)
+    );
+    click(&mut rt, "select-all");
+    assert_eq!(rt.state.picked().0, 0);
+}
+
+#[test]
+fn a_kind_and_a_tile_switch_only_themselves() {
+    let mut rt = demo_window();
+    rt.state.drop_all();
+    rt.frame(0.0);
+    click(&mut rt, "legend-caches");
+    let kinds: Vec<Kind> = rt
+        .state
+        .all
+        .iter()
+        .filter(|e| e.picked)
+        .map(|e| e.item.kind)
+        .collect();
+    assert_eq!(kinds, [Kind::Cache; 4]);
+    click(&mut rt, "tile-/Users/you/code/engine/target");
+    assert_eq!(rt.state.picked().0, 5);
+}
+
+#[test]
+fn a_kind_found_last_shows_at_the_top_of_the_list() {
+    let mut s = Ui::new(PathBuf::from("/"));
+    demo::fill(&mut s);
+    let (trees, rest): (Vec<_>, Vec<_>) = s
+        .all
+        .drain(..)
+        .map(|e| e.item)
+        .partition(|i| i.kind == Kind::Worktree);
+    s.add(rest);
+    let mut rt = window(s);
+    let top = rt.find("deps").expect("first header").1;
+    rt.update(move |s, _| s.add(trees));
+    for n in 1..90 {
+        rt.frame(f64::from(n) / 60.0);
+    }
+    let (_, y) = rt.find("worktrees").expect("the new header is in view");
+    assert!((y - top).abs() < 2.0, "{y} is not where {top} was");
+}
+
+#[test]
+fn finding_narrows_select_all() {
+    let mut rt = demo_window();
+    rt.state.drop_all();
+    rt.state.find.text = "voices".into();
+    rt.state.arrange();
+    rt.frame(0.0);
+    click(&mut rt, "select-all");
+    assert_eq!(rt.state.picked().0, 2);
+}
+
+#[test]
+fn what_holds_work_says_why_and_is_never_on_the_map() {
+    let mut rt = demo_window();
+    rt.state.show_stay = true;
+    rt.state.arrange();
+    let stay = rt
+        .state
+        .rows
+        .iter()
+        .filter(|r| matches!(r, RowRef::Stay(_)))
+        .count();
+    assert_eq!(stay, 3);
+    let on_map: Vec<usize> = rt
+        .state
+        .tiles(800.0, 600.0)
+        .into_iter()
+        .flat_map(|t| t.of)
+        .collect();
+    assert!(
+        on_map
+            .iter()
+            .all(|&n| rt.state.all[n].item.can != Can::Stay)
+    );
+    assert_eq!(on_map.len(), 24, "and everything old enough is");
+}
+
+#[test]
+fn the_map_shows_what_the_ruler_picks_and_nothing_more_recent() {
+    let mut rt = demo_window();
+    let (orbit, engine) = (
+        "tile-/Users/you/code/orbit/target",  // 12 days
+        "tile-/Users/you/code/engine/target", // 41 days
+    );
+    let sees = |rt: &mut Runtime<Ui>, key: &str| {
+        // Leaving tiles shrink away first.
+        for n in 0..90 {
+            redraw(rt);
+            rt.frame(f64::from(n) / 60.0);
+        }
+        rt.find(key).is_some()
+    };
+    assert!(sees(&mut rt, engine) && !sees(&mut rt, orbit));
+    assert_eq!(rt.state.recent().0, 9);
+
+    // Clicked off, it stays to be clicked on again.
+    click(&mut rt, engine);
+    assert_eq!(rt.state.picked().0, 23);
+    assert!(sees(&mut rt, engine));
+
+    rt.state.set_stop(2);
+    assert!(sees(&mut rt, orbit), "a week lets it in");
+    rt.state.set_stop(5);
+    assert!(!sees(&mut rt, engine) && !sees(&mut rt, orbit));
+
+    // Picked in the list, a recent one joins the map: what will go is always in sight.
+    let n = rt
+        .state
+        .all
+        .iter()
+        .position(|e| e.key.ends_with("orbit/target"));
+    rt.state.toggle(n.expect("orbit"));
+    assert!(sees(&mut rt, orbit));
+
+    rt.state.set_stop(8);
+    assert!(rt.state.tiles(800.0, 600.0).is_empty());
+}
+
+#[test]
+fn trash_then_put_back_ends_where_it_began() {
+    let mut rt = demo_window();
+    let before = rt.state.picked();
+    click(&mut rt, "go");
+    assert_eq!(rt.state.phase, Phase::Trashing);
+    wait(&mut rt.state, |s| s.phase == Phase::Done);
+    assert_eq!((rt.state.picked().0, rt.state.in_trash()), (0, before));
+    rt.state.settle();
+    rt.frame(0.0);
+    click(&mut rt, "side-Put back");
+    wait(&mut rt.state, |s| s.phase == Phase::Ready);
+    assert_eq!((rt.state.picked(), rt.state.in_trash().0), (before, 0));
+}
+
+#[test]
+fn deleting_for_good_asks_first() {
+    let mut rt = demo_window();
+    click(&mut rt, "go");
+    wait(&mut rt.state, |s| s.phase == Phase::Done);
+    rt.frame(0.0);
+    let bytes = rt.state.in_trash().1;
+    click(&mut rt, "go");
+    assert_eq!((rt.state.phase, rt.state.freed), (Phase::Sure, 0));
+    click(&mut rt, "go");
+    wait(&mut rt.state, |s| s.phase == Phase::Ready);
+    assert_eq!((rt.state.freed, rt.state.in_trash().0), (bytes, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_real_folder_goes_to_the_trash_and_comes_back() {
+    let root = std::env::temp_dir().join(format!("worktrash-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let modules = root.join("code/shop/node_modules");
+    std::fs::create_dir_all(&modules).expect("dirs");
+    std::fs::write(root.join("code/shop/package.json"), "{}").expect("write");
+    std::fs::write(modules.join("a.js"), vec![1u8; 2_000_000]).expect("write");
+    let old = std::time::SystemTime::now() - Duration::from_hours(24 * 60);
+    for p in [
+        modules.join("a.js"),
+        modules.clone(),
+        root.join("code/shop/package.json"),
+    ] {
+        std::fs::File::open(p)
+            .expect("open")
+            .set_modified(old)
+            .expect("mtime");
+    }
+    // SAFETY: the only test here that reaches the disk, so nothing else reads it.
+    unsafe { std::env::set_var("WORKTRASH_TRASH_DIR", root.join("bin")) };
+    let mut s = Ui::new(root.join("code"));
+    s.wake = Some(Arc::new(|| {}));
+    let line = work::Line {
+        tx: s.tx.clone(),
+        wake: Arc::new(|| {}),
+    };
+    work::scan(line, s.root.clone());
+    wait(&mut s, |s| s.phase == Phase::Ready);
+    assert_eq!(s.picked().0, 1);
+    s.trash();
+    wait(&mut s, |s| s.phase == Phase::Done);
+    assert!(!modules.exists() && root.join("bin/node_modules/a.js").exists());
+    s.put_back();
+    wait(&mut s, |s| s.phase == Phase::Ready);
+    assert!(modules.join("a.js").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

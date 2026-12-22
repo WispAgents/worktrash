@@ -5,6 +5,8 @@ use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        // Its housekeeping goes on after a commit, and its lock file comes and goes under the tests.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")
@@ -75,10 +77,16 @@ fn open_for_times(p: &Path) -> std::io::Result<std::fs::File> {
         .open(p)
 }
 
+/// The Trash these tests use: never the real one.
+fn bin_of(root: &Path) -> PathBuf {
+    root.with_extension("trash")
+}
+
 fn worktrash(root: &Path, extra: &[&str]) -> (String, bool) {
     let out = Command::new(env!("CARGO_BIN_EXE_worktrash"))
         .arg(root)
         .args(extra)
+        .env("WORKTRASH_TRASH_DIR", bin_of(root))
         .output()
         .expect("runs");
     (
@@ -210,7 +218,7 @@ fn clean_removes_only_what_holds_nothing_and_keeps_every_branch() {
     assert!(list.contains("1 uncommitted file"), "{list}");
     assert!(list.contains("commits off its branch"), "{list}");
     assert!(list.contains("in use"), "{list}");
-    assert!(list.contains("folder gone"), "{list}");
+    assert!(list.contains("1 worktree already gone"), "{list}");
     let line = |name: &str| {
         list.lines()
             .find(|l| l.ends_with(&format!("/{name}")) || l.ends_with(&format!("\\{name}")))
@@ -232,7 +240,7 @@ fn clean_removes_only_what_holds_nothing_and_keeps_every_branch() {
     assert!(!line("dirty").contains("will go"), "{list}");
     assert!(!line("detached").contains("will go"), "{list}");
     assert!(!line("busy").contains("will go"), "{list}");
-    assert!(list.contains("3 of them"), "{list}");
+    assert!(list.contains("can go: 3 folders"), "{list}");
 
     let (json, ok) = worktrash(&root, &["--json"]);
     assert!(
@@ -240,9 +248,9 @@ fn clean_removes_only_what_holds_nothing_and_keeps_every_branch() {
         "{json}"
     );
 
-    let (out, ok) = worktrash(&root, &["--clean", "--yes", "--branches"]);
+    let (out, ok) = worktrash(&root, &["--clean", "--yes", "--delete", "--branches"]);
     assert!(ok, "{out}");
-    assert!(out.contains("removed 3 folders"), "{out}");
+    assert!(out.contains("deleted 3 folders"), "{out}");
     assert!(out.contains("1 stale entry pruned"), "{out}");
     assert!(
         !wts.join("merged").exists()
@@ -292,5 +300,143 @@ fn without_yes_and_no_terminal_it_refuses_to_remove() {
         .expect("runs");
     assert!(!out.status.success());
     assert!(wt.exists(), "nothing removed without --yes");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Writes a file of `kb` kilobytes, its folders too.
+fn put(path: &Path, kb: usize) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+    std::fs::write(path, vec![7u8; kb * 1024]).expect("write");
+}
+
+/// Backdates everything under `dir`.
+fn age_all(dir: &Path, days: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    for e in std::fs::read_dir(dir).expect("dir").flatten() {
+        if e.file_type().expect("type").is_dir() {
+            age_all(&e.path(), days);
+        } else {
+            let f = open_for_times(&e.path())
+                .unwrap_or_else(|err| panic!("open {}: {err}", e.path().display()));
+            f.set_modified(t).expect("mtime");
+        }
+    }
+    open_for_times(dir)
+        .expect("open")
+        .set_modified(t)
+        .expect("mtime");
+}
+
+/// A home with one of each: things to find, and look-alikes that must never be listed.
+fn projects(name: &str) -> PathBuf {
+    let root = tmp(name);
+    put(&root.join("shop/package.json"), 1);
+    put(&root.join("shop/node_modules/react/index.js"), 3000);
+    put(
+        &root.join("shop/node_modules/react/node_modules/x/i.js"),
+        10,
+    );
+    put(&root.join("engine/Cargo.toml"), 1);
+    put(&root.join("engine/target/debug/engine"), 5000);
+    put(&root.join("ml/env-3.12/pyvenv.cfg"), 1);
+    put(&root.join("ml/env-3.12/lib/torch.so"), 2000);
+    put(&root.join("shared-build/.rustc_info.json"), 1);
+    put(&root.join("shared-build/release/app"), 2000);
+    // look-alikes
+    put(&root.join("photos/target/paris.jpg"), 4000);
+    put(&root.join("notes/node_modules/readme.txt"), 4000);
+    put(&root.join("venv-project/pyvenv.cfg"), 1);
+    put(&root.join("venv-project/thesis.py"), 4000);
+    put(&root.join("loose/package.json"), 1);
+    put(&root.join("loose/dist/only-copy.zip"), 4000);
+    put(&root.join("Tool.app/package.json"), 1);
+    put(&root.join("Tool.app/node_modules/a.js"), 4000);
+    // in git: one ignored `dist`, one checked-in `vendor` and `node_modules`
+    let site = root.join("site");
+    std::fs::create_dir_all(&site).expect("dir");
+    git(&site, &["init", "-q", "-b", "main"]);
+    put(&site.join("package.json"), 1);
+    put(&site.join("tool/package.json"), 1);
+    put(&site.join("tool/node_modules/kept.js"), 4000);
+    put(&site.join(".gitignore"), 0);
+    std::fs::write(site.join(".gitignore"), "dist\n").expect("write");
+    git(&site, &["add", "-A"]);
+    git(&site, &["commit", "-qm", "all"]);
+    put(&site.join("dist/app.js"), 2000);
+    age_all(&root, 60);
+    root
+}
+
+fn listed(root: &Path, json: &str, rel: &str) -> bool {
+    let path = rel.split('/').fold(root.to_path_buf(), |p, s| p.join(s));
+    let path = path.display().to_string().replace('\\', "\\\\");
+    json.contains(&format!("\"path\":\"{path}\""))
+}
+
+#[test]
+fn it_finds_what_can_be_made_again_and_nothing_that_only_looks_like_it() {
+    let root = projects("folders");
+    let (json, ok) = worktrash(&root, &["--json"]);
+    assert!(ok, "{json}");
+    for yes in [
+        "shop/node_modules",
+        "engine/target",
+        "ml/env-3.12",
+        "shared-build",
+        "site/dist",
+    ] {
+        assert!(listed(&root, &json, yes), "{yes} is missing: {json}");
+    }
+    for no in [
+        "shop/node_modules/react/node_modules",
+        "photos/target",
+        "notes/node_modules",
+        "venv-project",
+        "loose/dist",
+        "Tool.app/node_modules",
+        "site/tool/node_modules",
+    ] {
+        assert!(!listed(&root, &json, no), "{no} must not be listed: {json}");
+    }
+    let (json, _) = worktrash(&root, &["--json", "--only", "deps"]);
+    assert!(listed(&root, &json, "shop/node_modules") && !listed(&root, &json, "engine/target"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clean_moves_the_old_ones_to_the_trash_and_leaves_the_rest() {
+    let root = projects("trash");
+    // worked on today: its folders are recent, whatever their own dates
+    put(&root.join("shop/package.json"), 1);
+    let (list, _) = worktrash(&root, &["--list"]);
+    assert!(
+        list.contains("can go: 4 folders") && list.contains("1 more used in the last 30 days"),
+        "{list}"
+    );
+    let (out, ok) = worktrash(&root, &["--clean", "--yes"]);
+    assert!(ok && out.contains("moved 4 folders"), "{out}");
+    assert!(root.join("shop/node_modules").exists(), "recent: stays");
+    assert!(!root.join("engine/target").exists());
+    assert!(root.join("engine/Cargo.toml").exists());
+    let bin = bin_of(&root);
+    assert!(
+        bin.join("target/debug/engine").exists(),
+        "whole, in the Trash"
+    );
+    assert!(root.join("photos/target/paris.jpg").exists());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_the_folder_it_points_to() {
+    let root = tmp("links");
+    put(&root.join("real/big.bin"), 4000);
+    put(&root.join("app/package.json"), 1);
+    std::os::unix::fs::symlink(root.join("real"), root.join("app/node_modules")).expect("link");
+    age_all(&root.join("real"), 60);
+    let (json, _) = worktrash(&root, &["--json"]);
+    assert!(json.contains("\"folders\":[]"), "{json}");
     let _ = std::fs::remove_dir_all(&root);
 }

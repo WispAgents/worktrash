@@ -22,6 +22,39 @@ pub fn disk_usage(root: &Path) -> u64 {
     total
 }
 
+/// What deleting `root` gives back: like [`disk_usage`], but a hard-linked file counts only when every
+/// link to it is inside. pnpm and friends link packages from a store that keeps them.
+#[cfg(unix)]
+pub fn reclaimable(root: &Path) -> u64 {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    let mut links: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.nlink() > 1 {
+                let n = links.entry((meta.dev(), meta.ino())).or_default();
+                *n += 1;
+                if *n < meta.nlink() {
+                    continue;
+                }
+            }
+            total += meta.blocks() * 512;
+        }
+    }
+    total
+}
+
+#[cfg(not(unix))]
+pub fn reclaimable(root: &Path) -> u64 {
+    disk_usage(root)
+}
+
 #[cfg(unix)]
 fn allocated(meta: &fs::Metadata, seen: &mut HashSet<(u64, u64)>) -> u64 {
     use std::os::unix::fs::MetadataExt;

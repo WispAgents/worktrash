@@ -8,14 +8,19 @@
     reason = "a library for our own two programs, not a published API"
 )]
 
+pub mod config;
 pub mod folders;
 pub mod git;
+pub mod history;
 pub mod policy;
 pub mod rules;
 pub mod scan;
+pub mod schedule;
+pub mod shared;
 pub mod size;
 pub mod sweep;
 pub mod trash;
+pub mod trim;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};

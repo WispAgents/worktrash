@@ -55,6 +55,22 @@ pub fn reclaimable(root: &Path) -> u64 {
     disk_usage(root)
 }
 
+/// What deleting one file gives back: nothing while another name still holds it.
+#[cfg(unix)]
+pub fn file(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() > 1 {
+        0
+    } else {
+        meta.blocks() * 512
+    }
+}
+
+#[cfg(not(unix))]
+pub fn file(meta: &fs::Metadata) -> u64 {
+    meta.len()
+}
+
 #[cfg(unix)]
 fn allocated(meta: &fs::Metadata, seen: &mut HashSet<(u64, u64)>) -> u64 {
     use std::os::unix::fs::MetadataExt;

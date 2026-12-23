@@ -4,10 +4,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rune::{TextEdit, Waker};
+use worktrash::config::{self, Config};
+use worktrash::history::Batch;
 use worktrash::now_ms;
 use worktrash::policy::DAY_MS;
 use worktrash::rules::Kind;
-use worktrash::sweep::{Can, Item};
+use worktrash::sweep::{Can, Item, Options, days_ms};
 use worktrash::trash::Trashed;
 
 use crate::treemap::{Rect, squarify};
@@ -77,6 +79,15 @@ pub struct Tile {
 
 pub struct Ui {
     pub root: PathBuf,
+    /// The root was given on the command line, so the settings' folders don't count.
+    pub given: bool,
+    pub cfg: Config,
+    /// The settings are open, and what they were then.
+    pub settings: Option<Config>,
+    /// What was moved before the window opened, and can still come back.
+    pub last: Option<Batch>,
+    /// Something to know: what went wrong, or what's different now.
+    pub notice: Option<String>,
     pub home: String,
     pub all: Vec<Entry>,
     /// Found, but not on the map yet: they join a few times a second, not one by one.
@@ -107,6 +118,11 @@ impl Ui {
         let (tx, rx) = channel();
         Ui {
             root,
+            given: true,
+            cfg: Config::default(),
+            settings: None,
+            last: None,
+            notice: None,
             home: worktrash::home()
                 .map(|h| h.display().to_string())
                 .unwrap_or_default(),
@@ -150,7 +166,130 @@ impl Ui {
         self.read = 0;
         self.phase = Phase::Scanning;
         if let Some(l) = self.line() {
-            work::scan(l, self.root.clone());
+            work::scan(l, self.options());
+        }
+    }
+
+    // The settings ----------------------------------------------------------------------------
+
+    /// Takes the settings read from the disk, before the first scan.
+    pub fn configure(&mut self, c: Result<Config, String>, given: bool) {
+        self.given = given;
+        match c {
+            Ok(c) => {
+                let at = STOPS.iter().rposition(|(d, _)| *d as f64 <= c.old_days);
+                self.stop = at.unwrap_or(0);
+                self.cfg = c;
+            }
+            Err(e) => self.notice = Some(format!("Nothing can go until this is fixed. {e}")),
+        }
+        if let Some(r) = self.options().roots.first() {
+            self.root.clone_from(r);
+        }
+    }
+
+    pub fn options(&self) -> Options {
+        let mut o = Options::from(&self.cfg);
+        if self.given || o.roots.is_empty() {
+            o.roots = vec![worktrash::git::canon(&self.root)];
+        }
+        o.old_ms = self.old_ms();
+        o
+    }
+
+    pub fn open_settings(&mut self) {
+        if self.settings.is_some() {
+            return self.close_settings();
+        }
+        // The file may have been edited since.
+        if !self.pretend {
+            match config::load() {
+                Ok(c) => self.cfg = c,
+                Err(e) => {
+                    self.notice = Some(e);
+                    return;
+                }
+            }
+        }
+        self.settings = Some(self.cfg.clone());
+    }
+
+    /// Closes them, and looks again when they change what's found.
+    pub fn close_settings(&mut self) {
+        let Some(was) = self.settings.take() else {
+            return;
+        };
+        self.notice = None;
+        let c = &self.cfg;
+        let same = was.folders == c.folders
+            && was.keep == c.keep
+            && was.depth == c.depth
+            && days_ms(was.idle_days) == days_ms(c.idle_days)
+            && was.shared == c.shared;
+        if !same {
+            if was.folders != c.folders {
+                self.given = false;
+                if let Some(r) = self.options().roots.first() {
+                    self.root.clone_from(r);
+                }
+            }
+            self.rescan();
+        }
+    }
+
+    /// Changes a setting, for the command line too. What can't be saved isn't changed.
+    pub fn change(&mut self, f: impl FnOnce(&mut Config)) {
+        let mut new = self.cfg.clone();
+        f(&mut new);
+        if new == self.cfg {
+            return;
+        }
+        let saved = if self.pretend {
+            Ok(())
+        } else if new.schedule.every == self.cfg.schedule.every {
+            config::save(&new)
+        } else {
+            worktrash::schedule::apply(&new).and_then(|()| config::save(&new))
+        };
+        match saved {
+            Ok(()) => {
+                self.cfg = new;
+                self.notice = None;
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// Always keeps a folder from now on, or no longer.
+    pub fn keep(&mut self, n: usize, on: bool) {
+        if !self.choosing() {
+            return;
+        }
+        let path = self.all[n].item.path.clone();
+        self.change(|c| {
+            c.keep.retain(|k| *k != path);
+            if on {
+                c.keep.push(path.clone());
+            }
+        });
+        let keep = &self.cfg.keep;
+        let (now, old) = (self.now, self.old_ms());
+        for e in &mut self.all {
+            let kept = config::keeps(keep, &e.item.path);
+            if kept != e.item.kept {
+                e.item.kept = kept;
+                e.picked = e.item.can() == Can::Go && e.item.unused_for(now, old);
+            }
+        }
+        self.hover = None;
+        self.arrange();
+    }
+
+    /// The hours that count as in use, in words.
+    pub fn idle_words(&self) -> String {
+        match self.cfg.idle_days {
+            d if d <= 1.0 => format!("{:.0} hours", d * 24.0),
+            d => format!("{d} days"),
         }
     }
 
@@ -158,20 +297,36 @@ impl Ui {
 
     pub fn add(&mut self, items: impl IntoIterator<Item = Item>) {
         let old = self.old_ms();
-        for item in items {
+        for mut item in items {
+            item.set_old(self.now - old);
             self.all.push(Entry {
-                key: item.path.display().to_string(),
-                picked: item.can == Can::Go && item.unused_for(self.now, old),
+                key: item.key(),
+                picked: item.can() == Can::Go && item.unused_for(self.now, old),
                 item,
                 at: At::Disk,
                 moved: None,
                 refused: None,
             });
         }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
         self.all
             .sort_by(|a, b| b.item.bytes.cmp(&a.item.bytes).then(a.key.cmp(&b.key)));
         self.hover = None;
         self.arrange();
+    }
+
+    /// Whether it's the old parts of something that is picked whole: they go with it, and count once.
+    fn covered(&self, e: &Entry) -> bool {
+        e.item.kind == Kind::Trim
+            && self.all.iter().any(|o| {
+                o.picked
+                    && o.at == At::Disk
+                    && o.item.kind != Kind::Trim
+                    && e.item.path.starts_with(&o.item.path)
+            })
     }
 
     pub fn old_ms(&self) -> i64 {
@@ -181,16 +336,16 @@ impl Ui {
     /// Whether it's on the map: unused for as long as the ruler says, or picked by hand. One that was
     /// clicked off stays, so it can be clicked on again. What's more recent is only in the list.
     fn on_map(&self, e: &Entry) -> bool {
-        let old = e.item.can == Can::Go && e.item.unused_for(self.now, self.old_ms());
+        let old = e.item.can() == Can::Go && e.item.unused_for(self.now, self.old_ms());
         match e.at {
             At::Trash => false,
             At::Falling(_) => true,
-            At::Disk => e.item.can != Can::Stay && (e.picked || old),
+            At::Disk => Self::here(e) && (e.picked || old) && !self.covered(e),
         }
     }
 
     fn here(e: &Entry) -> bool {
-        e.at == At::Disk && e.item.can != Can::Stay
+        e.at == At::Disk && e.item.can() != Can::Stay && e.item.bytes > 0
     }
 
     /// The list's lines, for what's in the find field.
@@ -200,6 +355,7 @@ impl Ui {
             f.is_empty()
                 || e.key.to_lowercase().contains(&f)
                 || e.item.tech.to_lowercase().contains(&f)
+                || e.item.name.to_lowercase().contains(&f)
         };
         self.rows.clear();
         for kind in Kind::ALL {
@@ -215,7 +371,7 @@ impl Ui {
             }
         }
         let stay: Vec<usize> = (0..self.all.len())
-            .filter(|&n| self.all[n].item.can == Can::Stay && fits(&self.all[n]))
+            .filter(|&n| self.all[n].item.can() == Can::Stay && fits(&self.all[n]))
             .collect();
         if !stay.is_empty() {
             self.rows.push(RowRef::StayHead);
@@ -241,7 +397,9 @@ impl Ui {
         of.iter()
             .map(|&n| &self.all[n])
             .filter(|e| e.picked)
-            .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
+            .fold((0, 0), |(c, b), e| {
+                (c + 1, b + if self.covered(e) { 0 } else { e.item.bytes })
+            })
     }
 
     /// Why a click on a kind, or on all, would pick nothing. `None` when there is something to pick or drop.
@@ -249,7 +407,7 @@ impl Ui {
         let of = self.listed(kind);
         if of
             .iter()
-            .any(|&n| self.all[n].picked || self.all[n].item.can == Can::Go)
+            .any(|&n| self.all[n].picked || self.all[n].item.can() == Can::Go)
         {
             return None;
         }
@@ -260,15 +418,24 @@ impl Ui {
                 format!("Nothing to delete: no {what} match \u{201c}{find}\u{201d}")
             }
             0 => "Nothing to delete".into(),
-            1 => "Nothing to delete: the only one was used in the last 24 hours".into(),
-            n => format!("Nothing to delete: all {n} {what} were used in the last 24 hours"),
+            _ if of.iter().any(|&n| self.all[n].item.can() == Can::Ask) => {
+                format!("These {what} hold something of their own: pick them one by one")
+            }
+            1 => format!(
+                "Nothing to delete: the only one was used in the last {}",
+                self.idle_words()
+            ),
+            n => format!(
+                "Nothing to delete: all {n} {what} were used in the last {}",
+                self.idle_words()
+            ),
         })
     }
 
     pub fn picked(&self) -> (usize, u64) {
         self.all
             .iter()
-            .filter(|e| e.picked && Self::here(e))
+            .filter(|e| e.picked && Self::here(e) && !self.covered(e))
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
@@ -284,14 +451,14 @@ impl Ui {
     pub fn recent(&self) -> (usize, u64) {
         self.all
             .iter()
-            .filter(|e| Self::here(e) && !self.on_map(e))
+            .filter(|e| Self::here(e) && !self.on_map(e) && !self.covered(e))
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
     pub fn stay(&self) -> (usize, u64) {
         self.all
             .iter()
-            .filter(|e| e.item.can == Can::Stay)
+            .filter(|e| e.item.can() == Can::Stay)
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
@@ -306,9 +473,20 @@ impl Ui {
     pub fn ages(&self) -> [u64; STOPS.len()] {
         let mut out = [0; STOPS.len()];
         for e in self.all.iter().filter(|e| Self::here(e)) {
-            let days = (self.now - e.item.used_ms) / DAY_MS;
-            if let Some(i) = STOPS.iter().rposition(|(d, _)| days >= *d) {
-                out[i] += e.item.bytes;
+            // A build's old parts have dates of their own, so the rest of it counts without them.
+            let apart: u64 = self
+                .all
+                .iter()
+                .filter(|t| t.item.kind == Kind::Trim && e.item.kind != Kind::Trim)
+                .filter(|t| t.at == At::Disk && t.item.path == e.item.path)
+                .flat_map(|t| t.item.ages())
+                .map(|(_, b)| b)
+                .sum();
+            for (used, bytes) in e.item.ages() {
+                let days = (self.now - used) / DAY_MS;
+                if let Some(i) = STOPS.iter().rposition(|(d, _)| days >= *d) {
+                    out[i] += bytes.saturating_sub(apart);
+                }
             }
         }
         out
@@ -393,7 +571,7 @@ impl Ui {
         let free: Vec<usize> = of
             .iter()
             .copied()
-            .filter(|&n| self.all[n].item.can == Can::Go)
+            .filter(|&n| self.all[n].item.can() == Can::Go)
             .collect();
         let on = !free.iter().all(|&n| self.all[n].picked);
         for &n in if on { &free } else { of } {
@@ -414,8 +592,13 @@ impl Ui {
         self.stop = stop.min(STOPS.len() - 1);
         let (now, old) = (self.now, self.old_ms());
         for e in &mut self.all {
-            e.picked = e.item.can == Can::Go && e.item.unused_for(now, old);
+            if e.at == At::Disk {
+                e.item.set_old(now - old);
+            }
+            e.picked = e.item.can() == Can::Go && e.item.unused_for(now, old);
         }
+        // What's old inside a build depends on the ruler, so sizes moved.
+        self.sort();
     }
 
     pub fn trash(&mut self) {
@@ -437,15 +620,28 @@ impl Ui {
             .collect();
         self.phase = Phase::Trashing;
         self.hover = None;
-        work::trash(line, items, self.pretend);
+        self.notice = None;
+        work::trash(line, items, self.options().idle_ms, self.pretend);
     }
 
+    /// Puts back what was moved in this window, or else what was moved last before it.
     pub fn put_back(&mut self) {
-        if !matches!(self.phase, Phase::Done | Phase::Sure) {
+        let before = self.phase == Phase::Ready && self.last.is_some();
+        if !before && !matches!(self.phase, Phase::Done | Phase::Sure) {
             return;
         }
         let Some(line) = self.line() else { return };
-        let moved: Vec<Trashed> = self.all.iter().filter_map(|e| e.moved.clone()).collect();
+        self.notice = None;
+        let moved: Vec<(String, Trashed)> = if before {
+            let last = self.last.iter().flat_map(|b| &b.moved);
+            last.map(|m| (m.trashed.from.display().to_string(), m.trashed.clone()))
+                .collect()
+        } else {
+            self.all
+                .iter()
+                .filter_map(|e| Some((e.key.clone(), e.moved.clone()?)))
+                .collect()
+        };
         self.phase = Phase::Returning;
         work::put_back(line, moved, self.pretend);
     }
@@ -475,8 +671,32 @@ impl Ui {
 
     // What happens ----------------------------------------------------------------------------
 
-    fn entry(&mut self, path: &std::path::Path) -> Option<&mut Entry> {
-        self.all.iter_mut().find(|e| e.item.path == path)
+    fn entry(&mut self, key: &str) -> Option<&mut Entry> {
+        self.all.iter_mut().find(|e| e.key == key)
+    }
+
+    /// A build and its old parts are listed apart: when one goes or comes back, the other changes.
+    fn settle_twin(&mut self, key: &str, gone: bool) {
+        let Some(e) = self.all.iter().find(|e| e.key == key) else {
+            return;
+        };
+        let (path, kind, bytes) = (e.item.path.clone(), e.item.kind, e.item.bytes);
+        for o in &mut self.all {
+            if kind == Kind::Trim && o.item.path == path && o.item.kind != Kind::Trim {
+                o.item.bytes = if gone {
+                    o.item.bytes.saturating_sub(bytes)
+                } else {
+                    o.item.bytes + bytes
+                };
+            } else if kind != Kind::Trim
+                && o.item.kind == Kind::Trim
+                && o.item.path.starts_with(&path)
+                && o.moved.is_none()
+            {
+                o.at = if gone { At::Trash } else { At::Disk };
+                o.picked = false;
+            }
+        }
     }
 
     /// Takes the news. Returns whether anything changed, and in how many seconds to ask again.
@@ -510,31 +730,49 @@ impl Ui {
                 self.add(items);
                 self.phase = Phase::Ready;
             }
+            News::Last(b) => self.last = b.map(|b| *b),
             News::Removed(path, r) => {
-                let turn = ((path.as_os_str().len() % 7) as f32 - 3.0) * 0.05;
+                let turn = ((path.len() % 7) as f32 - 3.0) * 0.05;
+                let gone = r.is_ok();
+                let mut freed = 0;
                 if let Some(e) = self.entry(&path) {
                     e.picked = false;
                     match r {
                         Ok(moved) => {
                             e.at = At::Falling(turn);
+                            if moved.is_none() && e.item.is_final() {
+                                freed = e.item.bytes;
+                            }
                             e.moved = moved;
                         }
                         Err(why) => e.refused = Some(why),
                     }
                 }
+                self.freed += freed;
+                if gone {
+                    self.settle_twin(&path, true);
+                }
                 self.arrange();
             }
             News::AllRemoved => {
                 self.phase = if self.in_trash().0 > 0 {
+                    self.last = None;
                     Phase::Done
                 } else {
                     Phase::Ready
                 };
             }
             News::Back(path, r) => {
+                let at = worktrash::tilde(std::path::Path::new(&path), &self.home);
+                match &r {
+                    Ok(None) => {}
+                    Ok(Some(note)) => self.notice = Some(format!("{at} is back, {note}.")),
+                    Err(why) => self.notice = Some(format!("{at} didn't come back: {why}.")),
+                }
+                let back = r.is_ok();
                 if let Some(e) = self.entry(&path) {
                     match r {
-                        Ok(()) => {
+                        Ok(_) => {
                             e.at = At::Disk;
                             e.picked = true;
                         }
@@ -542,9 +780,16 @@ impl Ui {
                     }
                     e.moved = None;
                 }
+                if back {
+                    self.settle_twin(&path, false);
+                }
                 self.arrange();
-                if self.in_trash().0 == 0 {
-                    self.phase = Phase::Ready;
+            }
+            News::AllBack => {
+                self.phase = Phase::Ready;
+                // Moved before this window: the scan never saw them.
+                if self.last.take().is_some() {
+                    self.rescan();
                 }
             }
             News::Deleted(path, r) => {

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+- **Old parts of builds you still use**: a Cargo `target` you use every day used to stay whole, however big. Now the
+  pieces no recent build was made with can go, and the next build doesn't notice. Never while a build runs.
+- **Undo, any time**: `worktrash undo` puts back the last move, also after the app was closed. `worktrash history` lists
+  them all. A worktree comes back as a working checkout.
+- **Always keep**: `worktrash keep PATH`, `K` in the picker, or Keep in the app's list.
+- **By itself**: `worktrash schedule weekly` says what could go; with `--clean` it moves it to the Trash.
+- **Shared caches**, off by default: package managers' caches, iOS simulators, Android emulators. `--shared`, `s` in the
+  picker, or the app's settings.
+- **Settings** in the app (`⌘,`), in one file the command line reads too: folders, depth, what's in use, what's kept.
+- **For coding agents**: `worktrash mcp` lets one find, trash and undo, and nothing more.
+- **Changed**: `--clean` also takes old build parts unused for 30 days. Leave them out with
+  `--only worktrees,deps,builds,caches`.
+- **Changed**: `worktrash undo`, `history`, `keep`, `unkeep`, `schedule`, `config` and `mcp` are commands now. For a folder
+  of that name, write `./undo`.
+- **Fixed**: looking at a folder inside a repository now asks that repository's git too, so tracked files there are never
+  taken for output.
+
 ## 0.2.1
 
 - **App**: a kind with nothing to delete, such as builds that were all used today, is now greyed out and its

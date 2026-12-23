@@ -1,8 +1,8 @@
 [package]
 name = "worktrash"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Find what your work left on disk and can be made again: finished git worktrees, node_modules, old builds and caches. Pick, and send it to the Trash."
 license = "MIT"
 repository = "https://github.com/WispAgents/worktrash"
@@ -12,6 +12,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 crossterm = "0.29"
+serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }

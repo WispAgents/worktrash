@@ -2,17 +2,105 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::trim;
+
+/// The list of what a gathered folder holds, kept in it so it can be put back.
+const LIST: &str = ".worktrash-parts";
+
+/// What the folder in the Trash is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape {
+    /// The folder itself.
+    #[default]
+    Whole,
+    /// Old pieces of the build at `from`, gathered in one folder.
+    Build,
+    /// Things that belong together in `from`, gathered in one folder.
+    Set,
+}
+
+/// A linked worktree in the Trash, and what makes it a checkout again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tree {
+    pub common: PathBuf,
+    pub head: String,
+    pub branch: Option<String>,
+    /// Our copy of git's record of it.
+    pub record: PathBuf,
+}
+
 /// A folder in the Trash: where it was, and where it is now (None: the system didn't say, so only the
 /// system can put it back).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Trashed {
     pub from: PathBuf,
     pub at: Option<PathBuf>,
+    pub shape: Shape,
+    /// The folder's own number and birth. The Trash gives a name away again once it's free.
+    pub mark: Option<(u64, u64)>,
+    pub tree: Option<Tree>,
+}
+
+/// Whether what we moved is still in the Trash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum There {
+    Yes,
+    No,
+    /// The system won't say.
+    Unknown,
+}
+
+fn mark(p: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    let m = std::fs::symlink_metadata(p)?;
+    let born = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        m.ino()
+    };
+    #[cfg(not(unix))]
+    let id = 0;
+    Ok((id != 0 || born != 0).then_some((id, born)))
+}
+
+impl Trashed {
+    pub fn there(&self) -> There {
+        let Some(at) = &self.at else {
+            return There::Unknown;
+        };
+        match mark(at) {
+            Ok(m) if self.mark.is_none() || m == self.mark => There::Yes,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => There::Unknown,
+            _ => There::No,
+        }
+    }
+
+    /// Where it is, once we know it's really it.
+    fn found(&self) -> Result<&Path, String> {
+        let at = self.at.as_deref().ok_or(if cfg!(windows) {
+            "put it back from the Recycle Bin"
+        } else {
+            "put it back from the Trash itself"
+        })?;
+        match self.there() {
+            There::Yes => Ok(at),
+            There::No => Err("it's no longer in the Trash".into()),
+            There::Unknown => Err(
+                "the system won't open the Trash for this program (Full Disk Access allows it)"
+                    .into(),
+            ),
+        }
+    }
 }
 
 /// Moves `path` to the Trash. Nothing is copied, so it's instant whatever the size, and the space comes
 /// back when the Trash is emptied.
 pub fn put(path: &Path) -> Result<Trashed, String> {
+    let mark = mark(path).ok().flatten();
     // A test must never reach the real Trash, so it can name another folder.
     let at = match std::env::var_os("WORKTRASH_TRASH_DIR") {
         Some(dir) => Some(move_into(path, Path::new(&dir))?),
@@ -21,25 +109,149 @@ pub fn put(path: &Path) -> Result<Trashed, String> {
     Ok(Trashed {
         from: path.to_path_buf(),
         at,
+        mark,
+        ..Trashed::default()
     })
+}
+
+/// Moves some of what's in `base` to the Trash as one folder called `name`: a thousand pieces would bury
+/// everything else in there. All of them go or none.
+pub fn put_parts(
+    base: &Path,
+    paths: &[PathBuf],
+    name: &str,
+    shape: Shape,
+) -> Result<Trashed, String> {
+    let dates = trim::Dates::of(base, paths.iter());
+    let r = gather(base, paths, name)
+        .and_then(|(room, moved)| put(&room).inspect_err(|_| scatter(base, &room, &moved)));
+    dates.restore();
+    r.map(|t| Trashed {
+        from: base.to_path_buf(),
+        shape,
+        ..t
+    })
+}
+
+fn gather(base: &Path, paths: &[PathBuf], name: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let why = |e: std::io::Error| e.to_string();
+    let rel = paths
+        .iter()
+        .map(|p| p.strip_prefix(base).map(Path::to_path_buf))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let list: Vec<&str> = rel
+        .iter()
+        .map(|p| p.to_str().filter(|s| !s.contains('\n')))
+        .collect::<Option<_>>()
+        .ok_or("a name in it can't be written down")?;
+    let room = (1..1000)
+        .map(|n| match n {
+            1 => base.join(name),
+            n => base.join(format!("{name} {n}")),
+        })
+        .find(|p| !p.exists())
+        .ok_or("no free name")?;
+    std::fs::create_dir(&room).map_err(why)?;
+    let mut moved = Vec::new();
+    let r = std::fs::write(room.join(LIST), list.join("\n")).and_then(|()| {
+        for p in &rel {
+            let to = room.join(p);
+            std::fs::create_dir_all(to.parent().unwrap_or(&room))?;
+            std::fs::rename(base.join(p), &to)?;
+            moved.push(p.clone());
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => Ok((room, moved)),
+        Err(e) => {
+            scatter(base, &room, &moved);
+            Err(why(e))
+        }
+    }
+}
+
+/// Moves gathered things back to where they were. The room goes only when all of them left it.
+fn scatter(base: &Path, room: &Path, moved: &[PathBuf]) {
+    let back = moved
+        .iter()
+        .filter(|p| std::fs::rename(room.join(p), base.join(p)).is_ok())
+        .count();
+    if back == moved.len() {
+        let _ = std::fs::remove_dir_all(room);
+    }
 }
 
 /// Puts a folder back where it was. Refuses when something is there again.
 pub fn put_back(t: &Trashed) -> Result<(), String> {
-    let at = t.at.as_ref().ok_or("put it back from the Trash itself")?;
+    let at = t.found()?;
+    if t.shape != Shape::Whole {
+        return parts_back(t, at);
+    }
     if t.from.exists() {
         return Err("there is a new folder in its place".into());
     }
     if let Some(parent) = t.from.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(at, &t.from).map_err(|e| e.to_string())
+    std::fs::rename(at, &t.from).map_err(|e| e.to_string())?;
+    drop_note(at);
+    Ok(())
+}
+
+fn parts_back(t: &Trashed, at: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let list = std::fs::read_to_string(at.join(LIST))
+        .map_err(|e| format!("its list can't be read: {e}"))?;
+    let rel: Vec<PathBuf> = list.lines().map(PathBuf::from).collect();
+    if !rel
+        .iter()
+        .all(|p| p.components().all(|c| matches!(c, Component::Normal(_))))
+    {
+        return Err("its list was changed".into());
+    }
+    // A piece built again since is newer than ours; anything else there again is someone's.
+    if t.shape == Shape::Set && rel.iter().any(|p| t.from.join(p).exists()) {
+        return Err("there is a new one in its place".into());
+    }
+    let _held = trim::lock(&t.from)?;
+    let to: Vec<PathBuf> = rel.iter().map(|p| t.from.join(p)).collect();
+    let dates = trim::Dates::of(&t.from, to.iter());
+    for (rel, to) in rel.iter().zip(&to) {
+        let from = at.join(rel);
+        if to.exists() || !from.exists() {
+            continue; // built again, or put back by an earlier try
+        }
+        std::fs::create_dir_all(to.parent().unwrap_or(&t.from))
+            .and_then(|()| std::fs::rename(&from, to))
+            .map_err(|e| e.to_string())?;
+    }
+    dates.restore();
+    std::fs::remove_dir_all(at).map_err(|e| e.to_string())?;
+    drop_note(at);
+    Ok(())
 }
 
 /// Deletes a folder we moved to the Trash, and nothing else in there.
 pub fn delete(t: &Trashed) -> Result<(), String> {
-    let at = t.at.as_ref().ok_or("empty the Trash to free its space")?;
-    std::fs::remove_dir_all(at).map_err(|e| e.to_string())
+    let at = t
+        .found()
+        .map_err(|e| format!("{e}; empty the Trash to free its space"))?;
+    std::fs::remove_dir_all(at).map_err(|e| e.to_string())?;
+    drop_note(at);
+    Ok(())
+}
+
+/// Linux keeps a note beside each folder in the Trash; it goes when the folder does.
+fn drop_note(at: &Path) {
+    if cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var_os("WORKTRASH_TRASH_DIR").is_none()
+        && let (Some(name), Some(trash)) = (at.file_name(), at.parent().and_then(Path::parent))
+    {
+        let name = format!("{}.trashinfo", name.to_string_lossy());
+        let _ = std::fs::remove_file(trash.join("info").join(name));
+    }
 }
 
 fn move_into(path: &Path, dir: &Path) -> Result<PathBuf, String> {

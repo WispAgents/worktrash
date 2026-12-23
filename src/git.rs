@@ -84,11 +84,11 @@ pub fn list_worktrees(common_dir: &Path) -> Vec<Listed> {
 pub fn targets(common_dir: &Path) -> Vec<String> {
     let gd = format!("--git-dir={}", common_dir.display());
     let mut names = Vec::new();
-    if let Some(r) = git(&[&gd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
-        if let Some(b) = r.strip_prefix("refs/remotes/origin/") {
-            names.push(format!("origin/{b}"));
-            names.push(b.to_string());
-        }
+    if let Some(r) = git(&[&gd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        && let Some(b) = r.strip_prefix("refs/remotes/origin/")
+    {
+        names.push(format!("origin/{b}"));
+        names.push(b.to_string());
     }
     for b in ["main", "master", "trunk", "develop"] {
         names.push(format!("origin/{b}"));
@@ -269,6 +269,26 @@ pub fn ignores(root: &Path, path: &Path) -> bool {
     let root = root.display().to_string();
     let path = path.display().to_string();
     git_ok(&["-C", &root, "check-ignore", "-q", "--", &path])
+}
+
+/// The commit HEAD is on.
+pub fn head(path: &Path) -> Option<String> {
+    git(&["-C", &path.display().to_string(), "rev-parse", "HEAD"])
+}
+
+pub fn has_commit(common_dir: &Path, commit: &str) -> bool {
+    let gd = format!("--git-dir={}", common_dir.display());
+    git_ok(&[&gd, "cat-file", "-e", &format!("{commit}^{{commit}}")])
+}
+
+/// Whether `branch` still ends at `commit` and no checkout of the repository is on it.
+pub fn free_at(common_dir: &Path, branch: &str, commit: &str) -> bool {
+    let gd = format!("--git-dir={}", common_dir.display());
+    let name = format!("refs/heads/{branch}");
+    let tip = git(&[&gd, "rev-parse", "--verify", "--quiet", &name]);
+    let used = git(&[&gd, "worktree", "list", "--porcelain"])
+        .is_none_or(|l| l.lines().any(|l| l == format!("branch {name}")));
+    tip.as_deref() == Some(commit) && !used
 }
 
 /// Deletes a local branch with `-d` semantics against the default branch (only when nothing is on it alone).

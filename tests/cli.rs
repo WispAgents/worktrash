@@ -87,6 +87,7 @@ fn worktrash(root: &Path, extra: &[&str]) -> (String, bool) {
         .arg(root)
         .args(extra)
         .env("WORKTRASH_TRASH_DIR", bin_of(root))
+        .env("WORKTRASH_CONFIG_DIR", root.with_extension("config"))
         .output()
         .expect("runs");
     (
@@ -295,6 +296,7 @@ fn without_yes_and_no_terminal_it_refuses_to_remove() {
     let out = Command::new(env!("CARGO_BIN_EXE_worktrash"))
         .arg(&root)
         .arg("--clean")
+        .env("WORKTRASH_CONFIG_DIR", root.with_extension("config"))
         .stdin(std::process::Stdio::null())
         .output()
         .expect("runs");

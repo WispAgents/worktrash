@@ -234,6 +234,14 @@ const ROWS: &[Row] = &[
         "git worktree add <path> tiles",
     ),
     (
+        Kind::Trim,
+        "~/code/harbor/target",
+        "Rust",
+        2_900,
+        44,
+        "cargo build",
+    ),
+    (
         Kind::Cache,
         "~/code/drift/.godot",
         "Godot",
@@ -304,6 +312,7 @@ fn item(home: &str, now: i64, r: Row, can: Can, why: &str) -> Item {
             used_ms,
             touched_ms: used_ms,
         }),
+        kept: false,
         path,
     }
 }
@@ -377,6 +386,7 @@ pub fn done(s: &mut Ui) {
         e.moved = Some(Trashed {
             from: e.item.path.clone(),
             at: Some(e.item.path.clone()),
+            ..Trashed::default()
         });
     }
     s.arrange();
@@ -395,4 +405,79 @@ pub fn scanning(s: &mut Ui) {
     s.add(some);
     s.phase = Phase::Scanning;
     s.read = 48_640;
+}
+
+/// The settings, with a schedule on.
+pub fn settings(s: &mut Ui) {
+    fill(s);
+    s.cfg.folders = vec![
+        format!("{}/code", s.home).into(),
+        format!("{}/ml", s.home).into(),
+    ];
+    s.cfg.keep = vec![format!("{}/code/engine", s.home).into()];
+    s.cfg.schedule.every = Some(worktrash::config::Every::Week);
+    s.cfg.schedule.below = 10;
+    s.open_settings();
+}
+
+/// What all projects share, listed too.
+pub fn shared(s: &mut Ui) {
+    fill(s);
+    let row = |name: &str, tech, mb, days, can, why: &str| {
+        let r = (
+            Kind::Shared,
+            "~/.shared/x",
+            tech,
+            mb,
+            days,
+            "fills up again as you install",
+        );
+        let mut i = item(&s.home, s.now, r, can, why);
+        i.path = format!("{}/.shared/{name}", s.home).into();
+        i.name = name.into();
+        i
+    };
+    let data = "the apps and data in it go too";
+    let mut items = vec![
+        row("Gradle cache", "Gradle cache", 5_300, 38, Can::Go, ""),
+        row("npm cache", "npm cache", 3_300, 0, Can::InUse, "in use"),
+        row(
+            "Playwright browsers",
+            "Playwright browsers",
+            1_900,
+            61,
+            Can::Go,
+            "",
+        ),
+        row(
+            "iPhone 17, iOS 26.1",
+            "iOS simulator",
+            6_200,
+            33,
+            Can::Ask,
+            data,
+        ),
+    ];
+    if let Some(i) = items.last_mut() {
+        i.source = Source::Simulator("demo".into());
+    }
+    s.cfg.shared = true;
+    s.add(items);
+}
+
+/// Opened again after something was moved.
+pub fn last(s: &mut Ui) {
+    use worktrash::history::{Batch, Moved};
+    fill(s);
+    let moved = |name: &str, bytes| Moved {
+        name: name.into(),
+        kind: "builds".into(),
+        bytes,
+        trashed: Trashed::default(),
+    };
+    s.last = Some(Batch {
+        n: 1,
+        id: s.now - 3 * DAY_MS,
+        moved: vec![moved("a", 4_100 * MB), moved("b", 2_000 * MB)],
+    });
 }

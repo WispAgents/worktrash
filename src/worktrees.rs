@@ -27,6 +27,8 @@ pub struct Row {
     pub standing: Standing,
     pub label: String,
     pub size: u64,
+    /// You said to always keep it.
+    pub kept: bool,
 }
 
 /// What a repository's worktrees are judged against.
@@ -94,6 +96,7 @@ pub fn look(info: &RepoInfo, wt: &git::Listed, home: &str, min_idle_ms: i64, now
         standing,
         label,
         size,
+        kept: false,
     }
 }
 

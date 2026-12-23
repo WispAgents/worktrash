@@ -48,6 +48,10 @@ fn poll(s: &mut Ui, t: f64, tx: &mut Tx) -> bool {
 
 fn on_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
     match &ev.key {
+        _ if ev.is_command(',') => s.open_settings(),
+        Key::Escape if s.settings.is_some() => s.close_settings(),
+        // Behind the settings nothing may move.
+        _ if s.settings.is_some() => return false,
         _ if ev.is_command('a') => {
             let all = s.listed(None);
             s.flip(&all);
@@ -65,13 +69,21 @@ fn on_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 fn main() {
-    let root = std::env::args()
+    // What the schedule set in this window starts: no window, only the work.
+    if std::env::args().skip(1).eq(["schedule", "run"]) {
+        std::process::exit(i32::from(worktrash::schedule::run_and_tell().is_err()));
+    }
+    let given = std::env::args()
         .skip(1)
         .map(PathBuf::from)
-        .find(|p| p.is_dir())
+        .find(|p| p.is_dir());
+    let root = given
+        .clone()
         .or_else(worktrash::home)
         .unwrap_or_else(|| PathBuf::from("/"));
-    let state = Ui::new(root.clone());
+    let mut state = Ui::new(root);
+    state.configure(worktrash::config::load(), given.is_some());
+    let options = state.options();
     let news = state.tx.clone();
     let spec = AppSpec::<Ui> {
         min_size: Some((940.0, 620.0)),
@@ -83,6 +95,9 @@ fn main() {
             ("scanning", demo::scanning),
             ("done", demo::done),
             ("busy", demo::busy),
+            ("settings", demo::settings),
+            ("shared", demo::shared),
+            ("last", demo::last),
         ],
         ..AppSpec::new(
             "Worktrash",
@@ -109,7 +124,7 @@ fn main() {
                         tx: news.clone(),
                         wake: Arc::clone(wake),
                     },
-                    root.clone(),
+                    options.clone(),
                 );
             }
         })

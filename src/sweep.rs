@@ -4,12 +4,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::config::{self, Config};
 use crate::folders::{self, Folder};
-use crate::policy::{self, Standing};
-use crate::rules::Kind;
-use crate::trash::{self, Trashed};
+use crate::history::{self, Moved};
+use crate::policy::{self, DAY_MS, Standing};
+use crate::rules::{Kind, Rule};
+use crate::trash::{self, Shape, Trashed};
+use crate::trim::{self, Trim};
 use crate::worktrees::{self, RepoInfo, Row};
-use crate::{git, now_ms, par_map, scan};
+use crate::{git, now_ms, par_map, scan, shared};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -17,7 +20,41 @@ pub struct Options {
     pub depth: usize,
     /// Anything touched more recently is in use.
     pub idle_ms: i64,
+    /// Pieces of a build unused for this long are its old ones.
+    pub old_ms: i64,
     pub kinds: Vec<Kind>,
+    /// Never touched.
+    pub keep: Vec<PathBuf>,
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "days someone typed, far inside i64"
+)]
+pub fn days_ms(days: f64) -> i64 {
+    (days * DAY_MS as f64) as i64
+}
+
+impl From<&Config> for Options {
+    fn from(c: &Config) -> Options {
+        let mut roots = c.folders.clone();
+        if roots.is_empty() {
+            roots.extend(crate::home().map(|h| git::canon(&h)));
+        }
+        let mut kinds = Kind::USUAL.to_vec();
+        if c.shared {
+            kinds.push(Kind::Shared);
+        }
+        Options {
+            roots,
+            depth: c.depth,
+            idle_ms: days_ms(c.idle_days),
+            old_ms: days_ms(c.old_days),
+            kinds,
+            keep: c.keep.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +63,8 @@ pub enum Can {
     Go,
     /// It could be made again, but someone used it just now. Goes only when picked by hand.
     InUse,
+    /// It holds something of its own, such as a simulator's apps. Goes only when picked by hand.
+    Ask,
     /// It holds work, or belongs to another tool. Never goes.
     Stay,
 }
@@ -34,6 +73,11 @@ pub enum Can {
 pub enum Source {
     Worktree(Box<Row>, Vec<String>),
     Folder(Folder),
+    /// Old pieces of a build, and the build.
+    Trim(Trim, Folder),
+    Set(shared::Set),
+    /// Its number, for `simctl`.
+    Simulator(String),
 }
 
 /// One line of the list.
@@ -46,11 +90,14 @@ pub struct Item {
     pub tech: &'static str,
     pub bytes: u64,
     pub used_ms: i64,
+    /// What it is by itself; `can()` also knows what you keep.
     pub can: Can,
     /// Why it can go, or why it stays.
     pub why: String,
     /// How to have it again.
     pub back: String,
+    /// You said to always keep it. Shows in `can()` and `why()`.
+    pub kept: bool,
     pub source: Source,
 }
 
@@ -83,19 +130,31 @@ pub fn sweep(o: &Options, tell: &(dyn Fn(Event) + Sync)) -> Report {
     if let Some(h) = home.as_ref().filter(|h| o.roots.contains(h)) {
         found.candidates.extend(folders::xcode(h));
     }
-    found
-        .candidates
-        .retain(|c| c.rules.iter().any(|r| o.kinds.contains(&r.kind)));
+    let trims = |r: &Rule| r.tech == "Rust" && o.kinds.contains(&Kind::Trim);
+    found.candidates.retain(|c| {
+        c.rules
+            .iter()
+            .any(|r| o.kinds.contains(&r.kind) || trims(r))
+    });
     let now = now_ms();
     let items = Mutex::new(Vec::new());
-    let add = |i: Item| {
+    let add = |mut i: Item| {
+        i.kept = config::keeps(&o.keep, &i.path);
         tell(Event::Item(Box::new(i.clone())));
         if let Ok(mut v) = items.lock() {
             v.push(i);
         }
     };
     let measure = |c: &scan::Candidate| {
-        if let Some(f) = folders::look(c).filter(|f| o.kinds.contains(&f.rule.kind)) {
+        let Some(f) = folders::look(c) else { return };
+        if trims(f.rule) {
+            let mut t = trim::read(&f.path, now - o.idle_ms);
+            t.before = now - o.old_ms.max(o.idle_ms);
+            if t.parts.iter().map(|p| p.bytes).sum::<u64>() >= folders::SMALLEST {
+                add(from_trim(t, f.clone()));
+            }
+        }
+        if o.kinds.contains(&f.rule.kind) {
             add(from_folder(f, now, o.idle_ms));
         }
     };
@@ -106,13 +165,13 @@ pub fn sweep(o: &Options, tell: &(dyn Fn(Event) + Sync)) -> Report {
     let worktrees = std::thread::scope(|s| {
         let trees = s.spawn(|| {
             let rows = if o.kinds.contains(&Kind::Worktree) {
-                read_worktrees(&repos, &home_s, o.idle_ms, now, &add)
+                read_worktrees(&repos, &home_s, o, now, &add)
             } else {
                 Vec::new()
             };
             let going: Vec<&Path> = rows
                 .iter()
-                .filter(|r| policy::removable(&r.standing))
+                .filter(|r| policy::removable(&r.standing) && !r.kept)
                 .map(|r| r.path.as_path())
                 .collect();
             let left: Vec<_> = inside
@@ -122,7 +181,13 @@ pub fn sweep(o: &Options, tell: &(dyn Fn(Event) + Sync)) -> Report {
             par_map(&left, |c| measure(c));
             rows
         });
+        let shared = s.spawn(|| {
+            if let Some(h) = home.as_ref().filter(|_| o.kinds.contains(&Kind::Shared)) {
+                shared::look(&git::canon(h), o.idle_ms, now, &add);
+            }
+        });
         par_map(&outside, measure);
+        let _ = shared.join();
         trees.join().unwrap_or_default()
     });
     let mut items = items.into_inner().unwrap_or_default();
@@ -133,7 +198,7 @@ pub fn sweep(o: &Options, tell: &(dyn Fn(Event) + Sync)) -> Report {
 fn read_worktrees(
     repos: &[PathBuf],
     home: &str,
-    idle_ms: i64,
+    o: &Options,
     now: i64,
     add: &(dyn Fn(Item) + Sync),
 ) -> Vec<Row> {
@@ -147,7 +212,8 @@ fn read_worktrees(
         })
         .collect();
     let mut rows = par_map(&jobs, |(info, w)| {
-        let row = worktrees::look(info, w, home, idle_ms, now);
+        let mut row = worktrees::look(info, w, home, o.idle_ms, now);
+        row.kept = row.standing != Standing::Gone && config::keeps(&o.keep, &row.path);
         if row.standing != Standing::Gone {
             add(from_worktree(&row, &info.targets, now));
         }
@@ -176,6 +242,7 @@ fn from_worktree(r: &Row, targets: &[String], now: i64) -> Item {
             || "its commits stay in the repository".into(),
             |b| format!("git worktree add <path> {b}"),
         ),
+        kept: false,
         source: Source::Worktree(Box::new(r.clone()), targets.to_vec()),
     }
 }
@@ -192,7 +259,24 @@ fn from_folder(f: Folder, now: i64, idle_ms: i64) -> Item {
         can: if used { Can::InUse } else { Can::Go },
         why: if used { "in use".into() } else { String::new() },
         back: f.rule.back.into(),
+        kept: false,
         source: Source::Folder(f),
+    }
+}
+
+fn from_trim(t: Trim, f: Folder) -> Item {
+    Item {
+        kind: Kind::Trim,
+        path: f.path.clone(),
+        name: project_name(&f),
+        tech: f.rule.tech,
+        bytes: t.bytes(),
+        used_ms: t.used_ms(),
+        can: Can::Go,
+        why: "nothing built lately uses them".into(),
+        back: f.rule.back.into(),
+        kept: false,
+        source: Source::Trim(t, f),
     }
 }
 
@@ -224,6 +308,50 @@ fn project_name(f: &Folder) -> String {
 }
 
 impl Item {
+    pub fn can(&self) -> Can {
+        if self.kept { Can::Stay } else { self.can }
+    }
+
+    pub fn why(&self) -> &str {
+        if self.kept {
+            "you always keep it"
+        } else {
+            &self.why
+        }
+    }
+
+    /// Tells items apart: a build and its old pieces are at the same path.
+    pub fn key(&self) -> String {
+        let p = self.path.display();
+        if self.kind == Kind::Trim {
+            format!("{p} (old parts)")
+        } else {
+            p.to_string()
+        }
+    }
+
+    /// Whether it's deleted at once, with no Trash to put it back from.
+    pub fn is_final(&self) -> bool {
+        matches!(self.source, Source::Simulator(_))
+    }
+
+    /// Changes what counts as an old piece of a build. The others don't depend on it.
+    pub fn set_old(&mut self, before: i64) {
+        if let Source::Trim(t, _) = &mut self.source {
+            t.before = before;
+            self.bytes = t.bytes();
+            self.used_ms = t.used_ms();
+        }
+    }
+
+    /// When its bytes were last used: all at once, but for a build's pieces.
+    pub fn ages(&self) -> Vec<(i64, u64)> {
+        match &self.source {
+            Source::Trim(t, _) => t.parts.iter().map(|p| (p.used_ms, p.bytes)).collect(),
+            _ => vec![(self.used_ms, self.bytes)],
+        }
+    }
+
     /// Whether nobody used it for `old_ms`.
     pub fn unused_for(&self, now: i64, old_ms: i64) -> bool {
         now - self.used_ms >= old_ms
@@ -232,12 +360,22 @@ impl Item {
     /// What `--clean` takes and the picker starts with: a finished worktree, or a folder unused for
     /// `old_ms`.
     pub fn suggested(&self, now: i64, old_ms: i64) -> bool {
-        self.can == Can::Go && (self.kind == Kind::Worktree || self.unused_for(now, old_ms))
+        self.bytes > 0
+            && self.can() == Can::Go
+            && (self.kind == Kind::Worktree || self.unused_for(now, old_ms))
     }
 
     /// How it comes back, as the end of a sentence: `back with npm install`, `fills up again by itself`.
     pub fn returns(&self) -> String {
-        let told = ["fills up", "open it", "build in", "its commits"];
+        let told = [
+            "fills up",
+            "open it",
+            "build in",
+            "its commits",
+            "plug",
+            "make a new",
+            "add a new",
+        ];
         if told.iter().any(|t| self.back.starts_with(t)) {
             self.back.clone()
         } else {
@@ -254,44 +392,133 @@ pub enum How {
     Delete,
 }
 
+/// Leaves out the old pieces of builds that go whole anyway, so nothing counts twice.
+pub fn without_covered(mut items: Vec<Item>) -> Vec<Item> {
+    let whole: Vec<PathBuf> = items
+        .iter()
+        .filter(|i| i.kind != Kind::Trim)
+        .map(|i| i.path.clone())
+        .collect();
+    items.retain(|i| i.kind != Kind::Trim || !whole.iter().any(|w| i.path.starts_with(w)));
+    items
+}
+
 /// Removes one item, after asking again whether it still may go: someone may have started working in it
-/// since the scan. Gives back where it is in the Trash.
-pub fn remove(item: &Item, how: How, idle_ms: i64) -> Result<Option<Trashed>, String> {
-    if item.can == Can::Stay {
-        return Err(item.why.clone());
+/// since the scan, or said to keep it. What's trashed is written in the history as part of `batch`.
+pub fn remove(item: &Item, how: How, idle_ms: i64, batch: i64) -> Result<Option<Trashed>, String> {
+    if item.can() == Can::Stay {
+        return Err(item.why().into());
     }
-    match &item.source {
+    // Settings we can't read may hold a folder to keep: then nothing goes.
+    if config::keeps(&config::load()?.keep, &item.path) {
+        return Err("you always keep it".into());
+    }
+    let trashed = match &item.source {
+        Source::Worktree(r, _) if how == How::Delete => {
+            still(r, idle_ms)?;
+            return git::remove(&r.common, &r.path).map(|()| None);
+        }
         Source::Worktree(r, _) => {
-            let still = git::folder_only(&r.common, &r.path, r.branch.as_deref()) == Some(0)
-                && now_ms() - worktrees::touched_ms(&r.path) >= idle_ms;
-            if !still {
-                return Err("changed since the scan".into());
-            }
-            if how == How::Delete {
-                return git::remove(&r.common, &r.path).map(|()| None);
-            }
+            still(r, idle_ms)?;
+            trash_worktree(r)?
         }
         Source::Folder(f) => {
-            let real = std::fs::symlink_metadata(&f.path).is_ok_and(|m| m.is_dir());
-            if !real {
-                return Err("it's gone already".into());
-            }
+            check(f)?;
             if folders::touched_ms(&f.path) > f.touched_ms {
                 return Err("used since the scan".into());
-            }
-            if let Some(root) = &f.repo
-                && git::tracks(root, &f.path) != Some(false)
-            {
-                return Err("git tracks files in it now".into());
             }
             if how == How::Delete {
                 return std::fs::remove_dir_all(&f.path)
                     .map(|()| None)
                     .map_err(|e| e.to_string());
             }
+            trash::put(&f.path)?
+        }
+        Source::Trim(t, f) => {
+            check(f)?;
+            let _held = trim::lock(&t.target)?;
+            // Asked again with every build held off: what was used since the scan isn't old any more.
+            let now = trim::read(&t.target, t.before);
+            let paths: Vec<PathBuf> = now.parts.iter().flat_map(|p| p.paths.clone()).collect();
+            if paths.is_empty() {
+                return Err("nothing old is left in it".into());
+            }
+            if how == How::Delete {
+                return delete_parts(&t.target, &paths).map(|()| None);
+            }
+            let name = format!("{} old build parts", file_name(&f.project));
+            trash::put_parts(&t.target, &paths, &name, Shape::Build)?
+        }
+        Source::Set(s) => {
+            if let Some(why) = shared::set_busy(s) {
+                return Err(why.into());
+            }
+            if how == How::Delete {
+                return delete_parts(&s.base, &s.paths).map(|()| None);
+            }
+            trash::put_parts(&s.base, &s.paths, &item.name, Shape::Set)?
+        }
+        Source::Simulator(id) => return shared::delete_simulator(id).map(|()| None),
+    };
+    let moved = Moved {
+        name: item.name.clone(),
+        kind: item.kind.id().into(),
+        bytes: item.bytes,
+        trashed,
+    };
+    if let Err(e) = history::write(batch, &moved) {
+        // Most likely the disk is full, which is why someone is here. It did move, and can be undone from
+        // the Trash by hand, so this is no reason to stop.
+        eprintln!("worktrash: `undo` won't know about {}: {e}", item.key());
+    }
+    Ok(Some(moved.trashed))
+}
+
+/// It's still a folder of its own, and still nobody's source.
+fn check(f: &Folder) -> Result<(), String> {
+    if !std::fs::symlink_metadata(&f.path).is_ok_and(|m| m.is_dir()) {
+        return Err("it's gone already".into());
+    }
+    if let Some(root) = &f.repo
+        && git::tracks(root, &f.path) != Some(false)
+    {
+        return Err("git tracks files in it now".into());
+    }
+    Ok(())
+}
+
+fn still(r: &Row, idle_ms: i64) -> Result<(), String> {
+    let same = git::folder_only(&r.common, &r.path, r.branch.as_deref()) == Some(0)
+        && now_ms() - worktrees::touched_ms(&r.path) >= idle_ms;
+    same.then_some(())
+        .ok_or_else(|| "changed since the scan".into())
+}
+
+fn trash_worktree(r: &Row) -> Result<Trashed, String> {
+    let tree = history::remember(&r.path, &r.common, r.branch.as_deref())?;
+    match trash::put(&r.path) {
+        Ok(t) => Ok(Trashed {
+            tree: Some(tree),
+            ..t
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tree.record);
+            Err(e)
         }
     }
-    trash::put(&item.path).map(Some)
+}
+
+fn delete_parts(base: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let dates = trim::Dates::of(base, paths.iter());
+    let r = paths.iter().try_for_each(|p| {
+        if p.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        }
+    });
+    dates.restore();
+    r.map_err(|e| e.to_string())
 }
 
 /// Forgets a trashed worktree in its repository, so its branch is free again. Only once it won't be put

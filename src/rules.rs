@@ -10,11 +10,30 @@ pub enum Kind {
     Worktree,
     Deps,
     Build,
+    /// Old pieces of a build that's still in use (see `trim.rs`).
+    Trim,
     Cache,
+    /// What all projects share (see `shared.rs`). Only looked for when asked.
+    Shared,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Worktree, Kind::Deps, Kind::Build, Kind::Cache];
+    pub const ALL: [Kind; 6] = [
+        Kind::Worktree,
+        Kind::Deps,
+        Kind::Build,
+        Kind::Trim,
+        Kind::Cache,
+        Kind::Shared,
+    ];
+    /// What's looked for unless told otherwise.
+    pub const USUAL: [Kind; 5] = [
+        Kind::Worktree,
+        Kind::Deps,
+        Kind::Build,
+        Kind::Trim,
+        Kind::Cache,
+    ];
 
     /// The name people read.
     pub fn title(self) -> &'static str {
@@ -22,7 +41,9 @@ impl Kind {
             Kind::Worktree => "Worktrees",
             Kind::Deps => "Dependencies",
             Kind::Build => "Builds",
+            Kind::Trim => "Old build parts",
             Kind::Cache => "Caches",
+            Kind::Shared => "Shared caches",
         }
     }
 
@@ -32,7 +53,9 @@ impl Kind {
             Kind::Worktree => "worktrees",
             Kind::Deps => "deps",
             Kind::Build => "builds",
+            Kind::Trim => "trims",
             Kind::Cache => "caches",
+            Kind::Shared => "shared",
         }
     }
 

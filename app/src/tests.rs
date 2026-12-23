@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rune::{Env, Runtime};
+use worktrash::config::Every;
 use worktrash::rules::Kind;
 use worktrash::sweep::Can;
 
-use crate::model::{Phase, RowRef, Ui};
+use crate::model::{At, Phase, RowRef, Ui};
 use crate::{demo, views, work};
 
 fn window(s: Ui) -> Runtime<Ui> {
@@ -62,9 +63,9 @@ fn wait(s: &mut Ui, done: impl Fn(&Ui) -> bool) {
 #[test]
 fn it_opens_with_a_month_picked_and_the_ruler_changes_that() {
     let mut rt = demo_window();
-    assert_eq!(rt.state.picked().0, 24);
+    assert_eq!(rt.state.picked().0, 25);
     rt.state.set_stop(0);
-    assert_eq!(rt.state.picked().0, 31, "all but the two in use");
+    assert_eq!(rt.state.picked().0, 32, "all but the two in use");
     rt.state.set_stop(8);
     assert_eq!(rt.state.picked().0, 0);
 }
@@ -73,7 +74,7 @@ fn it_opens_with_a_month_picked_and_the_ruler_changes_that() {
 fn select_all_leaves_what_is_in_use_and_clicks_again_to_none() {
     let mut rt = demo_window();
     click(&mut rt, "select-all");
-    assert_eq!(rt.state.picked().0, 31);
+    assert_eq!(rt.state.picked().0, 32);
     assert!(
         rt.state
             .all
@@ -157,7 +158,7 @@ fn what_holds_work_says_why_and_is_never_on_the_map() {
             .iter()
             .all(|&n| rt.state.all[n].item.can != Can::Stay)
     );
-    assert_eq!(on_map.len(), 24, "and everything old enough is");
+    assert_eq!(on_map.len(), 25, "and everything old enough is");
 }
 
 #[test]
@@ -180,7 +181,7 @@ fn the_map_shows_what_the_ruler_picks_and_nothing_more_recent() {
 
     // Clicked off, it stays to be clicked on again.
     click(&mut rt, engine);
-    assert_eq!(rt.state.picked().0, 23);
+    assert_eq!(rt.state.picked().0, 24);
     assert!(sees(&mut rt, engine));
 
     rt.state.set_stop(2);
@@ -250,15 +251,18 @@ fn a_real_folder_goes_to_the_trash_and_comes_back() {
             .set_modified(old)
             .expect("mtime");
     }
-    // SAFETY: the only test here that reaches the disk, so nothing else reads it.
-    unsafe { std::env::set_var("WORKTRASH_TRASH_DIR", root.join("bin")) };
+    // SAFETY: the only test here that reaches the disk, so nothing else reads them.
+    unsafe {
+        std::env::set_var("WORKTRASH_TRASH_DIR", root.join("bin"));
+        std::env::set_var("WORKTRASH_CONFIG_DIR", root.join("config"));
+    }
     let mut s = Ui::new(root.join("code"));
     s.wake = Some(Arc::new(|| {}));
     let line = work::Line {
         tx: s.tx.clone(),
         wake: Arc::new(|| {}),
     };
-    work::scan(line, s.root.clone());
+    work::scan(line, s.options());
     wait(&mut s, |s| s.phase == Phase::Ready);
     assert_eq!(s.picked().0, 1);
     s.trash();
@@ -267,7 +271,105 @@ fn a_real_folder_goes_to_the_trash_and_comes_back() {
     s.put_back();
     wait(&mut s, |s| s.phase == Phase::Ready);
     assert!(modules.join("a.js").exists());
+
+    // Kept from the list, it stays for the command line too, until it's let go again.
+    let n = |s: &Ui| {
+        let at = s.all.iter().position(|e| e.item.kind == Kind::Deps);
+        at.expect("listed")
+    };
+    s.keep(n(&s), true);
+    assert_eq!((s.picked().0, s.stay().0), (0, 1));
+    let saved = worktrash::config::load().expect("settings").keep;
+    assert_eq!(saved, [s.all[n(&s)].item.path.clone()]);
+    s.keep(n(&s), false);
+    assert_eq!((s.picked().0, s.stay().0), (1, 0));
+
+    // A new window still knows what the old one moved.
+    s.trash();
+    wait(&mut s, |s| s.phase == Phase::Done);
+    let mut s = Ui::new(root.join("code"));
+    s.wake = Some(Arc::new(|| {}));
+    let line = work::Line {
+        tx: s.tx.clone(),
+        wake: Arc::new(|| {}),
+    };
+    work::scan(line, s.options());
+    wait(&mut s, |s| s.phase == Phase::Ready);
+    assert_eq!((s.all.len(), s.last.is_some()), (0, true));
+    s.put_back();
+    wait(&mut s, |s| s.phase == Phase::Ready && !s.all.is_empty());
+    assert!(modules.join("a.js").exists() && s.last.is_none());
+
+    // Settings nobody can read: it says so, and nothing goes.
+    std::fs::write(root.join("config/config"), "keeep = /x").expect("write");
+    s.configure(worktrash::config::load(), true);
+    assert!(s.notice.as_ref().is_some_and(|n| n.contains("line 1")));
+    s.trash();
+    wait(&mut s, |s| s.phase == Phase::Ready);
+    assert!(modules.exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_build_picked_whole_takes_its_old_parts_along_once() {
+    let mut rt = demo_window();
+    rt.state.drop_all();
+    let n = |rt: &Runtime<Ui>, k: Kind| {
+        let all = rt.state.all.iter();
+        let mut of = all.enumerate().filter(|(_, e)| e.item.kind == k);
+        of.find(|(_, e)| e.item.path.ends_with("harbor/target"))
+            .expect("harbor")
+            .0
+    };
+    let (trim, whole) = (n(&rt, Kind::Trim), n(&rt, Kind::Build));
+    rt.state.toggle(trim);
+    assert_eq!(rt.state.picked(), (1, 2_900_000_000));
+    rt.state.toggle(whole);
+    assert_eq!(rt.state.picked(), (1, 4_300_000_000));
+    click(&mut rt, "go");
+    wait(&mut rt.state, |s| s.phase == Phase::Done);
+    assert_eq!((rt.state.in_trash().0, rt.state.picked().0), (1, 0));
+    rt.state.put_back();
+    wait(&mut rt.state, |s| s.phase == Phase::Ready);
+    assert!(
+        rt.state
+            .all
+            .iter()
+            .any(|e| e.item.kind == Kind::Trim && e.at == At::Disk)
+    );
+}
+
+#[test]
+fn the_settings_open_change_and_close() {
+    let mut rt = demo_window();
+    click(&mut rt, "settings");
+    assert!(rt.find("go").is_some() && rt.find("select-all").is_none());
+    click(&mut rt, "every-Weekly");
+    assert_eq!(rt.state.cfg.schedule.every, Some(Every::Week));
+    click(&mut rt, "does-Move to the Trash");
+    assert!(rt.state.cfg.schedule.clean);
+    click(&mut rt, "shared");
+    assert!(rt.state.cfg.shared);
+    click(&mut rt, "go");
+    assert!(rt.state.settings.is_none() && rt.find("select-all").is_some());
+}
+
+#[test]
+fn what_holds_something_of_its_own_is_only_picked_by_hand() {
+    let mut s = Ui::new(PathBuf::from("/"));
+    s.wake = Some(Arc::new(|| {}));
+    demo::shared(&mut s);
+    let mut rt = window(s);
+    let sim = |rt: &Runtime<Ui>| {
+        let at = rt.state.all.iter().position(|e| e.item.is_final());
+        at.expect("a simulator")
+    };
+    click(&mut rt, "select-all");
+    assert!(!rt.state.all[sim(&rt)].picked);
+    let n = sim(&rt);
+    rt.state.toggle(n);
+    redraw(&mut rt);
+    assert!(rt.find("finals").is_some(), "it says it can't be put back");
 }
 
 #[test]

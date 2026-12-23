@@ -1,4 +1,4 @@
-//! The map: one tile per folder, as big as the space it takes. Above it the four kinds, below it the
+//! The map: one tile per folder, as big as the space it takes. Above it the kinds, below it the
 //! ruler that picks by age.
 
 use rune::{
@@ -16,18 +16,16 @@ use crate::views::list::{switch, switch_box, switch_ink, thousands};
 /// Tiles change places and come back on this.
 const MOVE: Spring = Spring::new(0.55, 0.12);
 
-/// The four kinds: what each colour means, and a switch for all of it.
+/// The kinds: what each colour means, and a switch for all of it.
 pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
     let roomy = w > 700.0;
     let mut r = row().gap(if roomy { 20.0 } else { 14.0 }).items_center();
     for k in Kind::ALL {
         let kind = Some(k);
         let (_, bytes) = s.shown(k);
-        if !s
-            .all
-            .iter()
-            .any(|e| e.at == At::Disk && e.item.can != Can::Stay && e.item.kind == k)
-        {
+        if !s.all.iter().any(|e| {
+            e.at == At::Disk && e.item.can() != Can::Stay && e.item.bytes > 0 && e.item.kind == k
+        }) {
             continue;
         }
         let name = row()
@@ -100,7 +98,7 @@ fn tile(s: &Ui, look: &Look, t: &Tile, map_h: f32) -> El {
     let (n, _) = s.picked_in(&t.of);
     let fallen = t.of.iter().all(|&n| s.all[n].at != At::Disk);
     let on = fallen || n == t.of.len(); // it keeps its colour on the way down
-    let busy = t.of.iter().all(|&n| s.all[n].item.can == Can::InUse);
+    let busy = t.of.iter().all(|&n| s.all[n].item.can() == Can::InUse);
     let bytes: u64 = t.of.iter().map(|&n| s.all[n].item.bytes).sum();
     let turn = match first.at {
         At::Falling(a) => a,

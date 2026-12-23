@@ -3,6 +3,7 @@
 mod foot;
 mod list;
 mod map;
+mod settings;
 
 #[cfg(test)]
 pub use list::thousands;
@@ -49,9 +50,15 @@ pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
                 .w(PANEL_W)
                 .h_full()
                 .fill(look.panel)
-                .child(list::header(s, &look))
-                .child(el().w_full().h(1.0).fill(look.line()))
-                .child(list::list(s, &look))
-                .child(foot::foot(s, &look)),
+                .children(if s.settings.is_some() {
+                    vec![settings::settings(s, &look)]
+                } else {
+                    vec![
+                        list::header(s, &look),
+                        el().w_full().h(1.0).fill(look.line()),
+                        list::list(s, &look),
+                        foot::foot(s, &look),
+                    ]
+                }),
         )
 }

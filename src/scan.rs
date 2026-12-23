@@ -114,12 +114,19 @@ pub fn find(
     let queue: Mutex<Vec<Job>> = Mutex::new(
         roots
             .iter()
-            .map(|r| Job {
-                dir: r.clone(),
-                depth: 0,
-                repo: None,
-                linked: false,
-                tools: false,
+            .map(|r| {
+                // The checkout around a root counts: git still has its say about what's in there.
+                let around = r
+                    .ancestors()
+                    .skip(1)
+                    .find_map(|a| checkout(a).map(|(_, linked)| (a.to_path_buf(), linked)));
+                Job {
+                    dir: r.clone(),
+                    depth: 0,
+                    linked: around.as_ref().is_some_and(|a| a.1),
+                    repo: around.map(|a| a.0),
+                    tools: false,
+                }
             })
             .collect(),
     );
@@ -164,7 +171,7 @@ impl Walk<'_> {
     /// Reads one folder: records what it is or holds, and returns the folders to read next.
     fn read(&self, job: &Job) -> Vec<Job> {
         let n = self.dirs.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 256 == 0 {
+        if n.is_multiple_of(256) {
             (self.progress)(n);
         }
         let mut job = job.clone();

@@ -27,6 +27,9 @@ pub struct Row {
     pub standing: Standing,
     pub label: String,
     pub size: u64,
+    /// You said to always keep it.
+    pub kept: bool,
+    pub read_ms: i64,
 }
 
 /// What a repository's worktrees are judged against.
@@ -77,7 +80,12 @@ pub fn look(info: &RepoInfo, wt: &git::Listed, home: &str, min_idle_ms: i64, now
             snap.merged = git::merged(&info.common, h, &info.targets) != git::Merged::No;
         }
     }
-    let standing = policy::standing(&snap, min_idle_ms);
+    let mut standing = policy::standing(&snap, min_idle_ms);
+    if standing == Standing::Idle
+        && let Some(what) = takes_along(&wt.path)
+    {
+        standing = Standing::Nested(what);
+    }
     let label = policy::label(&snap, &standing);
     // Every folder counts toward the total, even another tool's we'll never remove.
     let size = if exists {
@@ -94,17 +102,29 @@ pub fn look(info: &RepoInfo, wt: &git::Listed, home: &str, min_idle_ms: i64, now
         standing,
         label,
         size,
+        kept: false,
+        read_ms: now,
     }
 }
 
+/// What would go with a worktree though git calls it clean: git ignores what's in an ignored folder, and
+/// says nothing of a submodule's own branches.
+pub fn takes_along(path: &Path) -> Option<&'static str> {
+    if git::has_submodules(path) {
+        return Some("it has submodules");
+    }
+    git::nested(&size::gits_in(path))
+}
+
 fn count_changed(path: &Path) -> Option<u32> {
-    let out = std::process::Command::new("git")
+    let out = git::command()
         .args([
             "-C",
             &path.display().to_string(),
             "status",
             "--porcelain",
             "--untracked-files=normal",
+            "--ignore-submodules=none",
         ])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stderr(std::process::Stdio::null())

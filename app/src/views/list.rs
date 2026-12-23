@@ -114,7 +114,18 @@ pub fn header(s: &Ui, look: &Look) -> El {
         .pb(12.0)
         .gap(2.0)
         .window_drag()
-        .child(rolling)
+        .child(
+            row()
+                .w_full()
+                .child(rolling)
+                .child(spacer())
+                .child(quiet_button(
+                    look,
+                    "settings",
+                    "Settings",
+                    Ui::open_settings,
+                )),
+        )
         .child(text(line).font(body(13.0, 400.0)).color(look.dim()))
         .child(
             row()
@@ -156,6 +167,18 @@ pub fn header(s: &Ui, look: &Look) -> El {
                         ),
                 ),
         )
+}
+
+/// Words that can be clicked, where a button would be too loud.
+pub fn quiet_button(look: &Look, key: &str, label: &str, f: fn(&mut Ui)) -> El {
+    text(label.to_string())
+        .key(key.to_string())
+        .font(body(12.5, 600.0))
+        .color(look.dim())
+        .role("button")
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .on_press(f)
 }
 
 pub fn list(s: &Ui, look: &Look) -> El {
@@ -235,10 +258,14 @@ fn item(s: &Ui, look: &Look, n: usize) -> El {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let under = match (&e.refused, i.can, i.kind) {
+    let under = match (&e.refused, i.can(), i.kind) {
         (Some(why), _, _) => format!("stayed: {why}"),
-        (_, Can::InUse, _) => format!("{folder}, in use today"),
-        (_, _, Kind::Worktree) => i.why.clone(),
+        (_, Can::InUse, Kind::Shared) => format!("in use, {}", i.returns()),
+        (_, Can::InUse, _) => format!("{folder}, in use"),
+        (_, Can::Ask, _) => format!("{}, {}", i.tech, i.why()),
+        (_, _, Kind::Trim) => "nothing built lately uses them".into(),
+        (_, _, Kind::Shared) => format!("{}, {}", i.tech, i.returns()),
+        (_, _, Kind::Worktree) => i.why().into(),
         _ => format!("{folder}, {}", i.returns()),
     };
     let m = if e.picked { Mark::On } else { Mark::Off };
@@ -290,6 +317,15 @@ fn item(s: &Ui, look: &Look, n: usize) -> El {
                 ),
         )
         .child(
+            text("Keep")
+                .key(format!("keep-{}", e.key))
+                .font(body(11.5, 600.0))
+                .color(look.ink)
+                .group_opacity(0.0, 1.0)
+                .help("Always keep it, and don't list it any more")
+                .on_press(move |s: &mut Ui| s.keep(n, true)),
+        )
+        .child(
             text("Show")
                 .key(format!("show-{}", e.key))
                 .font(body(11.5, 600.0))
@@ -333,7 +369,7 @@ fn stay_head(s: &Ui, look: &Look) -> El {
             s.arrange();
         })
         .child(
-            text(format!("{n} worktrees stay, {}", size::human(bytes)))
+            text(format!("{n} stay, {}", size::human(bytes)))
                 .font(body(13.0, 600.0))
                 .color(look.dim()),
         )
@@ -365,12 +401,22 @@ fn stay(s: &Ui, look: &Look, n: usize) -> El {
                         .truncate(),
                 )
                 .child(
-                    text(i.why.clone())
+                    text(i.why().to_string())
                         .font(body(11.5, 400.0))
                         .color(look.dim())
                         .truncate(),
                 ),
         )
+        .child(if s.cfg.keep.contains(&i.path) {
+            text("Don't keep")
+                .key(format!("unkeep-{}", s.all[n].key))
+                .font(body(11.5, 600.0))
+                .color(look.ink)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut Ui| s.keep(n, false))
+        } else {
+            el()
+        })
         .child(
             text(size::human(i.bytes))
                 .font(body(12.0, 400.0))

@@ -3,7 +3,17 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// What a repository without a checkout has right in it.
+const BARE: [&str; 3] = ["HEAD", "objects", "refs"];
+
+/// Whether `dir` is a `.git`, or inside one: a submodule's repository there isn't one more.
+#[cfg(unix)]
+fn in_git(dir: &Path, root: &Path) -> bool {
+    dir.strip_prefix(root)
+        .is_ok_and(|p| p.as_os_str().is_empty() || p.components().any(|c| c.as_os_str() == ".git"))
+}
 
 pub fn disk_usage(root: &Path) -> u64 {
     let mut seen = HashSet::new();
@@ -24,16 +34,29 @@ pub fn disk_usage(root: &Path) -> u64 {
 
 /// What deleting `root` gives back: like [`disk_usage`], but a hard-linked file counts only when every
 /// link to it is inside. pnpm and friends link packages from a store that keeps them.
-#[cfg(unix)]
 pub fn reclaimable(root: &Path) -> u64 {
+    measure(root).0
+}
+
+/// [`reclaimable`], and every `.git` and bare repository under `root` seen on the way, but not its
+/// own.
+#[cfg(unix)]
+pub fn measure(root: &Path) -> (u64, Vec<PathBuf>) {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
     let mut links: HashMap<(u64, u64), u64> = HashMap::new();
     let mut total = 0u64;
+    let mut gits = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut bare = 0;
         for e in rd.flatten() {
+            let n = e.file_name();
+            bare += u8::from(BARE.iter().any(|b| n == *b));
+            if dir != root && n == ".git" {
+                gits.push(e.path());
+            }
             let Ok(meta) = e.metadata() else { continue };
             if meta.is_dir() {
                 stack.push(e.path());
@@ -46,13 +69,57 @@ pub fn reclaimable(root: &Path) -> u64 {
             }
             total += meta.blocks() * 512;
         }
+        if bare == 3 && !in_git(&dir, root) {
+            gits.push(dir);
+        }
     }
-    total
+    (total, gits)
 }
 
 #[cfg(not(unix))]
-pub fn reclaimable(root: &Path) -> u64 {
-    disk_usage(root)
+pub fn measure(root: &Path) -> (u64, Vec<PathBuf>) {
+    (disk_usage(root), gits_in(root))
+}
+
+/// Every `.git` and bare repository under `root`, but its own. Links aren't followed, and nothing in a `.git` is read.
+pub fn gits_in(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut bare = 0;
+        for e in rd.flatten() {
+            let n = e.file_name();
+            bare += u8::from(BARE.iter().any(|b| n == *b));
+            if n == ".git" {
+                if dir != root {
+                    found.push(e.path());
+                }
+            } else if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(e.path());
+            }
+        }
+        if bare == 3 && dir != root {
+            found.push(dir);
+        }
+    }
+    found
+}
+
+/// What deleting one file gives back: nothing while another name still holds it.
+#[cfg(unix)]
+pub fn file(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() > 1 {
+        0
+    } else {
+        meta.blocks() * 512
+    }
+}
+
+#[cfg(not(unix))]
+pub fn file(meta: &fs::Metadata) -> u64 {
+    meta.len()
 }
 
 #[cfg(unix)]

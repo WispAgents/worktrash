@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::git;
 use crate::rules::Rule;
 use crate::scan::Candidate;
-use crate::{mtime_ms, size};
+use crate::{mtime_ms, size, trim};
 
 /// Smaller than this isn't worth a line.
 pub const SMALLEST: u64 = 1_000_000;
@@ -22,33 +22,51 @@ pub struct Folder {
     pub used_ms: i64,
     /// The last change in the folder itself, to notice a build that started after the scan.
     pub touched_ms: i64,
+    /// Someone's work that would go along.
+    pub holds: Option<&'static str>,
 }
 
 /// Asks git and the disk about a candidate. None: it holds tracked files, or it's too small to matter.
 pub fn look(c: &Candidate) -> Option<Folder> {
     let rule = confirmed(c)?;
-    let bytes = size::reclaimable(&c.path);
+    let (bytes, gits) = size::measure(&c.path);
     if bytes < SMALLEST {
         return None;
     }
+    let holds = git::nested(&gits);
     let project = if rule.dirs.is_empty() && c.repo.is_none() {
         c.path.clone() // a shared build folder, away from any project
     } else {
         c.path.parent().unwrap_or(&c.path).to_path_buf()
     };
+    let touched = touched(rule, &c.path);
     Some(Folder {
-        used_ms: used_ms(&c.path, &project, c.repo.as_deref()),
-        touched_ms: touched_ms(&c.path),
+        used_ms: used_ms(&c.path, &project, c.repo.as_deref()).max(touched),
+        touched_ms: touched,
         path: c.path.clone(),
         rule,
         project,
         repo: c.repo.clone(),
         bytes,
+        holds,
     })
+}
+
+/// The last change in a folder. Cargo's say little at the top: it may build for a week deep inside.
+pub fn touched(rule: &Rule, path: &Path) -> i64 {
+    let t = touched_ms(path);
+    if rule.tech == "Rust" {
+        t.max(trim::newest(path))
+    } else {
+        t
+    }
 }
 
 /// The rule that holds once we look inside and ask git.
 fn confirmed(c: &Candidate) -> Option<&'static Rule> {
+    if c.path.join(".git").exists() {
+        return None; // a checkout of its own, whatever it's called
+    }
     if let Some(root) = &c.repo
         && git::tracks(root, &c.path) != Some(false)
     {

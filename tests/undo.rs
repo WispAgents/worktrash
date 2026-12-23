@@ -19,12 +19,17 @@ fn setup(name: &str) -> (PathBuf, Options) {
     )
     .expect("write");
     // SAFETY: every test in this file sets the same variable to the same folder.
-    unsafe { std::env::set_var("WORKTRASH_TRASH_DIR", bin()) };
+    unsafe {
+        std::env::set_var("WORKTRASH_TRASH_DIR", bin());
+        std::env::set_var("WORKTRASH_CONFIG_DIR", bin().with_extension("config"));
+    }
     let options = Options {
         roots: vec![worktrash::git::canon(&root.join("code"))],
         depth: 8,
         idle_ms: 0,
-        kinds: Kind::ALL.to_vec(),
+        old_ms: 0,
+        kinds: Kind::USUAL.to_vec(),
+        keep: Vec::new(),
     };
     (root, options)
 }
@@ -53,7 +58,7 @@ fn a_trashed_folder_comes_back_whole() {
         (Kind::Deps, Can::Go, "shop")
     );
     let before = size(&item.path);
-    let t = sweep::remove(item, How::Trash, 0)
+    let t = sweep::remove(item, How::Trash, 0, 1)
         .expect("goes")
         .expect("we know where");
     assert!(!item.path.exists());
@@ -66,7 +71,7 @@ fn a_trashed_folder_comes_back_whole() {
 fn put_back_never_writes_over_a_new_folder() {
     let (root, o) = setup("newer");
     let r = sweep::sweep(&o, &|_| {});
-    let t = sweep::remove(&r.items[0], How::Trash, 0)
+    let t = sweep::remove(&r.items[0], How::Trash, 0, 1)
         .expect("goes")
         .expect("where");
     std::fs::create_dir_all(&t.from).expect("installed again");
@@ -83,7 +88,7 @@ fn a_folder_used_since_the_scan_stays() {
     let r = sweep::sweep(&o, &|_| {});
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(r.items[0].path.join(".package-lock.json"), "{}").expect("an install");
-    let e = sweep::remove(&r.items[0], How::Trash, 0).expect_err("stays");
+    let e = sweep::remove(&r.items[0], How::Trash, 0, 1).expect_err("stays");
     assert!(e.contains("since the scan"), "{e}");
     assert!(r.items[0].path.exists());
     let _ = std::fs::remove_dir_all(&root);
@@ -94,7 +99,10 @@ fn many_of_one_name_can_go_at_once() {
     let root = std::env::temp_dir().join(format!("worktrash-undo-many-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     // SAFETY: every test in this file sets the same variable to the same folder.
-    unsafe { std::env::set_var("WORKTRASH_TRASH_DIR", bin()) };
+    unsafe {
+        std::env::set_var("WORKTRASH_TRASH_DIR", bin());
+        std::env::set_var("WORKTRASH_CONFIG_DIR", bin().with_extension("config"));
+    }
     let all: Vec<PathBuf> = (0..200)
         .map(|n| root.join(format!("{n}/node_modules")))
         .collect();

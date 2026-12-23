@@ -5,6 +5,7 @@ use worktrash::size;
 
 use crate::model::{Phase, Ui};
 use crate::theme::{Look, body};
+use crate::views::list::quiet_button;
 
 const W: f32 = 368.0;
 
@@ -14,7 +15,31 @@ pub fn foot(s: &Ui, look: &Look) -> El {
             .h(1.0)
             .fill(look.line()),
     );
-    let c = c.child(disk(s, look));
+    let mut c = c.child(disk(s, look));
+    if let Some(n) = &s.notice {
+        c = c.child(note(look, n.clone()).key("notice"));
+    }
+    let finals = s
+        .all
+        .iter()
+        .filter(|e| e.picked && e.item.is_final())
+        .count();
+    if finals > 0 {
+        let what = if finals == 1 {
+            "1 simulator is".into()
+        } else {
+            format!("{finals} simulators are")
+        };
+        c = c.child(
+            note(
+                look,
+                format!(
+                    "{what} deleted at once. The Trash can't hold them, so they can't be put back."
+                ),
+            )
+            .key("finals"),
+        );
+    }
     let (n, _) = s.picked();
     let (gone, gone_bytes) = s.in_trash();
     let folders = |n: usize| format!("{n} folder{}", if n == 1 { "" } else { "s" });
@@ -61,6 +86,30 @@ pub fn foot(s: &Ui, look: &Look) -> El {
             } else {
                 format!("Move {} to Trash", folders(n))
             };
+            if let Some(b) = s.last.as_ref().filter(|_| s.phase == Phase::Ready) {
+                let bytes = b.moved.iter().map(|m| m.bytes).sum();
+                let ago = worktrash::ago(s.now - b.id);
+                let when = if ago == "now" {
+                    "just now".into()
+                } else {
+                    format!("{ago} ago")
+                };
+                c = c.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .child(note(
+                            look,
+                            format!(
+                                "Last moved {when}: {}, {}",
+                                folders(b.moved.len()),
+                                size::human(bytes)
+                            ),
+                        ))
+                        .child(spacer())
+                        .child(quiet_button(look, "undo-last", "Put back", Ui::put_back)),
+                );
+            }
             c.child(main_button(look, &label, n > 0, Ui::trash))
         }
     }
@@ -131,7 +180,7 @@ fn disk(s: &Ui, look: &Look) -> El {
         )
 }
 
-fn main_button(look: &Look, label: &str, on: bool, f: fn(&mut Ui)) -> El {
+pub fn main_button(look: &Look, label: &str, on: bool, f: fn(&mut Ui)) -> El {
     let b = row()
         .key("go")
         .w_full()

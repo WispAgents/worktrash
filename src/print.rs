@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use worktrash::policy::{self, Standing};
 use worktrash::rules::Kind;
-use worktrash::sweep::{Can, Item, Report};
-use worktrash::{ago, size, tilde};
+use worktrash::sweep::{self, Can, Item, Report};
+use worktrash::{ago, config, size, tilde};
 
 /// Lines shown per kind before the rest is summed up.
 const TOP: usize = 12;
@@ -37,19 +37,26 @@ const COLOR: Ink = Ink {
 
 pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: bool) {
     let c = if tty { COLOR } else { PLAIN };
-    let items = &report.items;
+    // A build with no parts old enough has nothing to say.
+    let items: Vec<&Item> = report.items.iter().filter(|i| i.bytes > 0).collect();
     let stale = report
         .worktrees
         .iter()
         .filter(|r| r.standing == Standing::Gone)
         .count();
     if items.is_empty() && stale == 0 {
-        println!("nothing to clean up here.");
+        say!("nothing to clean up here.");
         return;
     }
-    let going: Vec<&Item> = items.iter().filter(|i| i.suggested(now, old_ms)).collect();
+    let going = sweep::without_covered(
+        items
+            .iter()
+            .filter(|i| i.suggested(now, old_ms))
+            .map(|i| (*i).clone())
+            .collect(),
+    );
     let going_bytes: u64 = going.iter().map(|i| i.bytes).sum();
-    println!(
+    say!(
         "{}{} can go{}: {}, all of it can be made again.\n",
         c.bold,
         size::human(going_bytes),
@@ -59,13 +66,14 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
     for kind in Kind::ALL {
         let shown: Vec<&Item> = items
             .iter()
+            .copied()
             .filter(|i| i.kind == kind && (all || i.suggested(now, old_ms)))
             .collect();
         if shown.is_empty() {
             continue;
         }
         let bytes = shown.iter().map(|i| i.bytes).sum();
-        println!(
+        say!(
             "{}{}{}  {}{}, {}{}",
             c.bold,
             kind.title(),
@@ -82,7 +90,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
         let rest = &shown[top.min(shown.len())..];
         if !rest.is_empty() {
             let bytes = rest.iter().map(|i| i.bytes).sum();
-            println!(
+            say!(
                 "  {}{:>7}  in {} smaller ones{}",
                 c.dim,
                 size::human(bytes),
@@ -90,7 +98,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
                 c.off
             );
         }
-        println!();
+        say!();
     }
     footer(report, all, now, old_ms, stale, &c);
 }
@@ -101,11 +109,11 @@ fn line(i: &Item, home: &str, now: i64, old_ms: i64, c: &Ink) {
     } else {
         "       ".into()
     };
-    let note = match (i.why.as_str(), i.kind) {
+    let note = match (i.why(), i.kind) {
         ("", _) => i.back.clone(),
         (why, _) => why.to_string(),
     };
-    println!(
+    say!(
         "  {:>7}  {:>5}  {mark}  {:<30}  {}",
         size::human(i.bytes),
         ago(now - i.used_ms),
@@ -116,31 +124,31 @@ fn line(i: &Item, home: &str, now: i64, old_ms: i64, c: &Ink) {
 
 fn footer(report: &Report, all: bool, now: i64, old_ms: i64, stale: usize, c: &Ink) {
     let sum = |f: &dyn Fn(&Item) -> bool| {
-        report
-            .items
+        // What's in a kept folder, or the old parts of a build in use, is counted with it.
+        let of = report.items.iter().filter(|i| f(i)).cloned().collect();
+        sweep::without_covered(of)
             .iter()
-            .filter(|i| f(i))
             .fold((0usize, 0u64), |(n, b), i| (n + 1, b + i.bytes))
     };
-    let recent = sum(&|i| i.can != Can::Stay && !i.suggested(now, old_ms));
-    let kept = sum(&|i| i.can == Can::Stay);
+    let recent = sum(&|i| i.can() != Can::Stay && i.bytes > 0 && !i.suggested(now, old_ms));
+    let kept = sum(&|i| i.can() == Can::Stay);
     if recent.0 > 0 {
-        println!(
-            "{} more used in the last {} days ({}).",
+        say!(
+            "{} more used in the last {} ({}).",
             recent.0,
-            old_ms / policy::DAY_MS,
+            config::days(config::in_days(old_ms)),
             size::human(recent.1)
         );
     }
     if kept.0 > 0 {
-        println!(
-            "{} kept: they hold work, are in use, or belong to another tool ({}).",
-            count(kept.0, "worktree"),
+        say!(
+            "{} kept: they hold work, are in use, belong to another tool, or you keep them ({}).",
+            count(kept.0, "folder"),
             size::human(kept.1)
         );
     }
     if stale > 0 {
-        println!(
+        say!(
             "{} already gone from disk, still on record in git.",
             count(stale, "worktree")
         );
@@ -150,9 +158,10 @@ fn footer(report: &Report, all: bool, now: i64, old_ms: i64, stale: usize, c: &I
     } else {
         ""
     };
-    println!(
+    say!(
         "{}`worktrash` picks one by one   `worktrash --clean` moves them to the Trash{all_hint}{}",
-        c.dim, c.off
+        c.dim,
+        c.off
     );
 }
 
@@ -174,7 +183,9 @@ fn string(s: &str) -> String {
     o
 }
 
-/// `worktrees`, `total_bytes` and `can_go_bytes` are what 0.1 printed; `folders` came with 0.2.
+/// `worktrees`, `total_bytes` and `can_go_bytes` are what 0.1 printed; `folders` came with 0.2, `trims` with
+/// 0.3. Trims are apart from `folders`: someone who deletes every folder that can go must not delete a whole
+/// build for its old parts.
 pub fn json(report: &Report, now: i64, old_ms: i64) {
     let mut o = String::from("{\"worktrees\":[");
     for (n, r) in report.worktrees.iter().enumerate() {
@@ -193,15 +204,19 @@ pub fn json(report: &Report, now: i64, old_ms: i64) {
             } else {
                 "null".into()
             },
-            string(&r.label),
-            policy::removable(&r.standing),
+            string(if r.kept {
+                "you always keep it"
+            } else {
+                &r.label
+            }),
+            policy::removable(&r.standing) && !r.kept,
         );
     }
     let trees = &report.worktrees;
     let total: u64 = trees.iter().map(|r| r.size).sum();
     let going: u64 = trees
         .iter()
-        .filter(|r| policy::removable(&r.standing))
+        .filter(|r| policy::removable(&r.standing) && !r.kept)
         .map(|r| r.size)
         .sum();
     let _ = write!(
@@ -211,7 +226,7 @@ pub fn json(report: &Report, now: i64, old_ms: i64) {
     let folders: Vec<&Item> = report
         .items
         .iter()
-        .filter(|i| i.kind != Kind::Worktree)
+        .filter(|i| i.kind != Kind::Worktree && i.kind != Kind::Trim)
         .collect();
     for (n, i) in folders.iter().enumerate() {
         if n > 0 {
@@ -227,7 +242,7 @@ pub fn json(report: &Report, now: i64, old_ms: i64) {
             i.bytes,
             (now - i.used_ms) / policy::HOUR_MS,
             string(&i.back),
-            i.can == Can::InUse,
+            i.can() == Can::InUse,
             i.suggested(now, old_ms),
         );
     }
@@ -235,13 +250,34 @@ pub fn json(report: &Report, now: i64, old_ms: i64) {
         folders.iter().filter(|i| f(i)).map(|i| i.bytes).sum()
     };
     let techs: BTreeSet<&str> = folders.iter().map(|i| i.tech).collect();
+    let trims: Vec<String> = report
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Trim)
+        .map(|i| {
+            format!(
+                "{{\"build\":{},\"project\":{},\"tech\":{},\"old_bytes\":{},\"idle_hours\":{},\"can_go\":{}}}",
+                string(&i.path.display().to_string()),
+                string(&i.name),
+                string(i.tech),
+                i.bytes,
+                if i.bytes > 0 {
+                    ((now - i.used_ms) / policy::HOUR_MS).to_string()
+                } else {
+                    "null".into()
+                },
+                i.suggested(now, old_ms),
+            )
+        })
+        .collect();
     let techs: Vec<String> = techs.into_iter().map(string).collect();
     let _ = write!(
         o,
-        "],\"folders_bytes\":{},\"folders_can_go_bytes\":{},\"techs\":[{}]}}",
+        "],\"folders_bytes\":{},\"folders_can_go_bytes\":{},\"techs\":[{}],\"trims\":[{}]}}",
         sum(&|_| true),
         sum(&|i| i.suggested(now, old_ms)),
-        techs.join(",")
+        techs.join(","),
+        trims.join(",")
     );
-    println!("{o}");
+    say!("{o}");
 }

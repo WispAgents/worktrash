@@ -47,17 +47,21 @@ impl Look {
             (Kind::Worktree, false) => 0x002b_6cc4,
             (Kind::Deps, false) => 0x001f_9d6b,
             (Kind::Build, false) => 0x00d9_821b,
+            (Kind::Trim, false) => 0x00ad_9a12,
             (Kind::Cache, false) => 0x00b2_478f,
+            (Kind::Shared, false) => 0x006a_55c8,
             (Kind::Worktree, true) => 0x004a_86e0,
             (Kind::Deps, true) => 0x0022_a06b,
             (Kind::Build, true) => 0x00c9_862a,
+            (Kind::Trim, true) => 0x00bf_ab2c,
             (Kind::Cache, true) => 0x00cf_5fa6,
+            (Kind::Shared, true) => 0x0093_80ea,
         })
     }
     /// Text on a picked tile.
     pub fn on_kind(&self, k: Kind) -> Color {
         match (k, self.dark) {
-            (Kind::Worktree | Kind::Cache, false) => Color::WHITE,
+            (Kind::Worktree | Kind::Cache | Kind::Shared, false) => Color::WHITE,
             _ => Color::srgb(0x000c_120e),
         }
     }

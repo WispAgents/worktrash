@@ -42,6 +42,8 @@ pub enum Standing {
     /// holds work: n paths and/or commits off its branch
     Holds(u32),
     InUse,
+    /// something else would go along: another worktree, a clone with work, submodules
+    Nested(&'static str),
     /// clean and idle: may go
     Idle,
 }
@@ -88,6 +90,7 @@ pub fn label(s: &Snap, st: &Standing) -> String {
             _ => "holds work".into(),
         },
         Standing::InUse => "in use".into(),
+        Standing::Nested(what) => (*what).into(),
         Standing::Idle => {
             if let Some((n, merged)) = s.pr_ended {
                 format!("PR #{n} {}", if merged { "merged" } else { "closed" })

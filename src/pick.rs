@@ -1,6 +1,7 @@
 //! The picker: every folder that can go, grouped by kind, each with a checkbox. `Picker` is the whole
 //! behaviour, without a terminal; `run` draws it and feeds it keys.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -8,9 +9,10 @@ use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetFor
 use crossterm::{cursor, execute, queue, terminal};
 
 use crate::print::count;
+use std::path::PathBuf;
 use worktrash::rules::Kind;
 use worktrash::sweep::{Can, Item};
-use worktrash::{ago, size, tilde};
+use worktrash::{ago, config, history, size, tilde};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -23,12 +25,44 @@ enum Next {
     Stay,
     Quit,
     Go,
+    /// Always keep this one, or no longer.
+    Keep(usize),
+    Shared,
+    Undo,
 }
 
+/// What was picked and typed, for when the picker opens again on another list: by the item's key, whether
+/// it was picked and whether it was kept.
+#[derive(Default)]
+pub struct Carry {
+    marks: HashMap<String, (bool, bool)>,
+    filter: String,
+    at: Option<String>,
+}
+
+/// How the picker was left.
+pub enum End {
+    Quit,
+    Go(Vec<Item>),
+    /// Look again, with what all projects share or without.
+    Shared,
+    Undo,
+}
+
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a mode of its own, on or off"
+)]
 struct Picker<'a> {
     /// What may go; what holds work isn't here.
     items: Vec<&'a Item>,
     picked: Vec<bool>,
+    /// Kept since the picker opened. They stay in the list, so it can be taken back.
+    kept: Vec<bool>,
+    /// What went wrong, until the next key.
+    note: Option<String>,
+    shared: bool,
+    delete: bool,
     lines: Vec<Line>,
     at: usize,
     top: usize,
@@ -41,10 +75,17 @@ struct Picker<'a> {
 }
 
 impl<'a> Picker<'a> {
-    fn new(all: &'a [Item], now: i64, old_ms: i64) -> Self {
-        let items: Vec<&Item> = all.iter().filter(|i| i.can != Can::Stay).collect();
+    fn new(all: &'a [Item], now: i64, old_ms: i64, shared: bool) -> Self {
+        let items: Vec<&Item> = all
+            .iter()
+            .filter(|i| i.can() != Can::Stay && i.bytes > 0)
+            .collect();
         let mut p = Picker {
             picked: items.iter().map(|i| i.suggested(now, old_ms)).collect(),
+            kept: vec![false; items.len()],
+            note: None,
+            shared,
+            delete: false,
             items,
             lines: Vec::new(),
             at: 0,
@@ -97,7 +138,7 @@ impl<'a> Picker<'a> {
         let free: Vec<usize> = of
             .iter()
             .copied()
-            .filter(|&n| self.items[n].can == Can::Go)
+            .filter(|&n| self.items[n].can() == Can::Go && !self.kept[n])
             .collect();
         let on = !free.iter().all(|&n| self.picked[n]);
         for &n in if on { &free } else { of } {
@@ -105,9 +146,20 @@ impl<'a> Picker<'a> {
         }
     }
 
+    /// Whether it's the old parts of a build that goes whole: they don't count twice.
+    fn covered(&self, n: usize) -> bool {
+        let i = self.items[n];
+        i.kind == Kind::Trim
+            && self
+                .items
+                .iter()
+                .zip(&self.picked)
+                .any(|(o, on)| *on && o.kind != Kind::Trim && i.path.starts_with(&o.path))
+    }
+
     fn sum(&self, of: &[usize]) -> (usize, u64) {
         of.iter()
-            .filter(|&&n| self.picked[n])
+            .filter(|&&n| self.picked[n] && !self.covered(n))
             .fold((0, 0), |(c, b), &n| (c + 1, b + self.items[n].bytes))
     }
 
@@ -142,6 +194,7 @@ impl<'a> Picker<'a> {
                 _ => Next::Stay,
             };
         }
+        self.note = None;
         let last = self.lines.len().saturating_sub(1);
         match k.code {
             KeyCode::Down | KeyCode::Char('j') => self.at = (self.at + 1).min(last),
@@ -153,7 +206,7 @@ impl<'a> Picker<'a> {
             KeyCode::Char(' ') => match self.lines.get(self.at) {
                 Some(Line::Head(k)) => self.flip(&self.shown(Some(*k))),
                 Some(Line::Item(n)) => {
-                    self.picked[*n] = !self.picked[*n];
+                    self.picked[*n] = !self.picked[*n] && !self.kept[*n];
                     self.at = (self.at + 1).min(last);
                 }
                 None => {}
@@ -161,10 +214,18 @@ impl<'a> Picker<'a> {
             KeyCode::Char('a') => self.flip(&self.shown(None)),
             KeyCode::Char('n') => self.picked.fill(false),
             KeyCode::Char('o') => {
-                for (on, i) in self.picked.iter_mut().zip(&self.items) {
-                    *on = i.suggested(self.now, self.old_ms);
+                for (n, i) in self.items.iter().enumerate() {
+                    self.picked[n] = i.suggested(self.now, self.old_ms) && !self.kept[n];
                 }
             }
+            KeyCode::Char('K') => {
+                if let Some(Line::Item(n)) = self.lines.get(self.at) {
+                    return Next::Keep(*n);
+                }
+                self.note = Some("point at a folder to keep it".into());
+            }
+            KeyCode::Char('s') => return Next::Shared,
+            KeyCode::Char('u') => return Next::Undo,
             KeyCode::Char('/') => self.typing = true,
             KeyCode::Enter => self.asking = self.total().0 > 0,
             KeyCode::Esc if !self.filter.is_empty() => {
@@ -177,6 +238,39 @@ impl<'a> Picker<'a> {
         Next::Stay
     }
 
+    /// Marks what these paths keep.
+    fn keep(&mut self, paths: &[PathBuf]) {
+        for (n, i) in self.items.iter().enumerate() {
+            self.kept[n] = config::keeps(paths, &i.path);
+            self.picked[n] &= !self.kept[n];
+        }
+    }
+
+    fn leave(&self, c: &mut Carry) {
+        for (n, i) in self.items.iter().enumerate() {
+            c.marks.insert(i.key(), (self.picked[n], self.kept[n]));
+        }
+        c.filter.clone_from(&self.filter);
+        c.at = match self.lines.get(self.at) {
+            Some(Line::Item(n)) => Some(self.items[*n].key()),
+            _ => None,
+        };
+    }
+
+    fn resume(&mut self, c: &Carry) {
+        for (n, i) in self.items.iter().enumerate() {
+            if let Some((picked, kept)) = c.marks.get(&i.key()) {
+                (self.picked[n], self.kept[n]) = (*picked, *kept);
+            } else if !c.marks.is_empty() {
+                self.picked[n] = false; // new here, and a filter may hide it
+            }
+        }
+        self.filter.clone_from(&c.filter);
+        self.arrange();
+        let here = |l: &Line| matches!(l, Line::Item(n) if Some(self.items[*n].key()) == c.at);
+        self.at = self.lines.iter().position(here).unwrap_or(0);
+    }
+
     fn draw(
         &mut self,
         out: &mut impl Write,
@@ -184,7 +278,7 @@ impl<'a> Picker<'a> {
         w: usize,
         h: usize,
     ) -> std::io::Result<()> {
-        let room = h.saturating_sub(5).max(1);
+        let room = h.saturating_sub(6).max(1);
         self.top = self.top.min(self.at);
         if self.at >= self.top + room {
             self.top = self.at + 1 - room;
@@ -213,28 +307,48 @@ impl<'a> Picker<'a> {
             }
         }
         row(out, w, &[(Style::Dim, format!(" {}", self.detail(home)))])?;
-        let (style, foot) = if self.asking {
-            (
-                Style::Bold,
+        let finals = (0..self.items.len())
+            .filter(|&n| self.picked[n] && self.items[n].is_final())
+            .count();
+        let what = count(n, "folder");
+        let size = size::human(bytes);
+        let mut more = String::new();
+        let (style, foot) = if let Some(note) = &self.note {
+            (Style::Bold, format!(" {note}"))
+        } else if self.asking {
+            let ask = if self.delete {
+                format!("Delete {what} ({size}) for good?")
+            } else if finals > 0 {
                 format!(
-                    " Move {} ({}) to the Trash?  enter yes   any other key no",
-                    count(n, "folder"),
-                    size::human(bytes)
-                ),
-            )
+                    "Move {} ({size}) to the Trash, and delete {} for good?",
+                    count(n - finals, "folder"),
+                    count(finals, "simulator"),
+                )
+            } else {
+                format!("Move {what} ({size}) to the Trash?")
+            };
+            more = " enter yes   any other key no".into();
+            (Style::Bold, format!(" {ask}"))
         } else if self.typing {
             (Style::Bold, format!(" find: {}_", self.filter))
         } else {
-            (
-                Style::Dim,
-                " space pick   a all   n none   o old ones   / find   enter move to Trash   q quit"
-                    .into(),
-            )
+            more = format!(
+                " {}   K keep   u undo last   s {} shared caches   q quit",
+                if self.delete {
+                    "enter delete for good"
+                } else {
+                    "enter move to Trash"
+                },
+                if self.shared { "hide" } else { "show" }
+            );
+            let keys = " space pick   a all   n none   o old ones   / find";
+            (Style::Dim, keys.into())
         };
         row(out, w, &[])?;
+        row(out, w, &[(style, foot)])?;
         // The last line is left without a line break, or the screen scrolls.
         queue!(out, terminal::Clear(terminal::ClearType::CurrentLine))?;
-        paint(out, style, &clip(&foot, w))?;
+        paint(out, style, &clip(&more, w))?;
         queue!(out, terminal::Clear(terminal::ClearType::FromCursorDown))?;
         out.flush()
     }
@@ -252,7 +366,7 @@ impl<'a> Picker<'a> {
             w,
             &[
                 (Style::Here, pointer(here)),
-                (Style::Bold, format!("{mark} {:<14}", k.title())),
+                (Style::Bold, format!("{mark} {:<16}", k.title())),
                 (
                     Style::Dim,
                     format!("{n} of {} picked, {}", of.len(), size::human(bytes)),
@@ -272,7 +386,12 @@ impl<'a> Picker<'a> {
     ) -> std::io::Result<()> {
         let i = self.items[n];
         let on = self.picked[n];
-        let note = if i.why.is_empty() { i.tech } else { &i.why };
+        let note = match i.why() {
+            _ if self.kept[n] => "you always keep it",
+            "" if i.kind == Kind::Shared => &i.name,
+            "" => i.tech,
+            why => why,
+        };
         row(
             out,
             w,
@@ -367,28 +486,57 @@ fn paint(out: &mut impl Write, style: Style, text: &str) -> std::io::Result<()> 
     queue!(out, Print(text), SetAttribute(Attribute::Reset), ResetColor)
 }
 
-/// Shows the picker. None: the user left without choosing.
-pub fn run(all: &[Item], home: &str, now: i64, old_ms: i64) -> std::io::Result<Option<Vec<Item>>> {
-    let mut p = Picker::new(all, now, old_ms);
+/// Shows the picker. `carry` is how it was left the time before, and holds how it's left now.
+pub fn run(
+    all: &[Item],
+    home: &str,
+    now: i64,
+    old_ms: i64,
+    shared: bool,
+    delete: bool,
+    carry: &mut Carry,
+) -> std::io::Result<End> {
+    let mut p = Picker::new(all, now, old_ms, shared);
+    p.delete = delete;
+    p.resume(carry);
     let mut out = std::io::stdout();
     terminal::enable_raw_mode()?;
     execute!(out, terminal::EnterAlternateScreen, cursor::Hide)?;
     let end = (|| {
         loop {
-            let (w, h) = terminal::size()?;
-            p.draw(&mut out, home, w.into(), h.into())?;
-            let Event::Key(k) = event::read()? else {
+            let size = terminal::size()?;
+            p.draw(&mut out, home, size.0.into(), size.1.into())?;
+            let Event::Key(key) = event::read()? else {
                 continue;
             };
-            if k.kind == KeyEventKind::Release {
+            if key.kind == KeyEventKind::Release {
                 continue;
             }
-            match p.key(k) {
+            match p.key(key) {
                 Next::Stay => {}
-                Next::Quit => return Ok(None),
+                Next::Quit => return Ok(End::Quit),
+                Next::Shared => {
+                    p.leave(carry);
+                    return Ok(End::Shared);
+                }
+                Next::Undo => match history::last() {
+                    Some(_) => return Ok(End::Undo),
+                    None => p.note = Some("nothing to undo".into()),
+                },
+                Next::Keep(n) => {
+                    let on = !p.kept[n];
+                    match config::set_kept(&p.items[n].path, on) {
+                        // It goes for all that's in it too.
+                        Ok(_) => match config::load() {
+                            Ok(c) => p.keep(&c.keep),
+                            Err(e) => p.note = Some(e),
+                        },
+                        Err(e) => p.note = Some(e),
+                    }
+                }
                 Next::Go => {
                     let picked = p.items.iter().zip(&p.picked);
-                    return Ok(Some(
+                    return Ok(End::Go(
                         picked
                             .filter(|(_, on)| **on)
                             .map(|(i, _)| (*i).clone())
@@ -406,7 +554,6 @@ pub fn run(all: &[Item], home: &str, now: i64, old_ms: i64) -> std::io::Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use worktrash::folders::Folder;
     use worktrash::policy::DAY_MS;
     use worktrash::rules::RULES;
@@ -425,6 +572,7 @@ mod tests {
             can,
             why: String::new(),
             back: "npm install".into(),
+            kept: false,
             source: Source::Folder(Folder {
                 path: path.into(),
                 rule: &RULES[0],
@@ -433,6 +581,7 @@ mod tests {
                 bytes,
                 used_ms: 0,
                 touched_ms: 0,
+                holds: None,
             }),
         }
     }
@@ -462,7 +611,7 @@ mod tests {
     #[test]
     fn it_starts_with_the_old_ones_and_hides_what_holds_work() {
         let all = some();
-        let p = Picker::new(&all, NOW, 30 * DAY_MS);
+        let p = Picker::new(&all, NOW, 30 * DAY_MS, false);
         assert_eq!(p.picked, [true, false, false, true]);
         assert_eq!(p.total(), (2, 1000));
     }
@@ -470,7 +619,7 @@ mod tests {
     #[test]
     fn all_picks_everything_but_what_is_in_use_and_again_drops_it() {
         let all = some();
-        let mut p = Picker::new(&all, NOW, 30 * DAY_MS);
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
         press(&mut p, "a");
         assert_eq!(p.picked, [true, true, false, true]);
         press(&mut p, "a");
@@ -484,7 +633,7 @@ mod tests {
     #[test]
     fn space_on_a_header_picks_its_kind_and_on_a_line_only_that() {
         let all = some();
-        let mut p = Picker::new(&all, NOW, 30 * DAY_MS);
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
         press(&mut p, "n ");
         assert_eq!(
             p.picked,
@@ -498,7 +647,7 @@ mod tests {
     #[test]
     fn find_narrows_what_all_picks() {
         let all = some();
-        let mut p = Picker::new(&all, NOW, 30 * DAY_MS);
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
         press(&mut p, "n/DIST\na");
         assert_eq!(p.picked, [false, false, false, true]);
     }
@@ -506,7 +655,7 @@ mod tests {
     #[test]
     fn enter_asks_first_and_needs_something_picked() {
         let all = some();
-        let mut p = Picker::new(&all, NOW, 30 * DAY_MS);
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
         assert_eq!(press(&mut p, "\n"), Next::Stay);
         assert_eq!(press(&mut p, "x"), Next::Stay, "any other key is a no");
         assert_eq!(press(&mut p, "\ny"), Next::Go);
@@ -516,9 +665,65 @@ mod tests {
     }
 
     #[test]
+    fn old_parts_do_not_count_twice_and_kept_ones_cannot_be_picked() {
+        let all = [
+            item("/a/target", Kind::Build, 900, 0, Can::InUse),
+            item("/a/target", Kind::Trim, 400, 90, Can::Go),
+            item("/b/target", Kind::Trim, 0, 90, Can::Go),
+        ];
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
+        assert_eq!(p.total(), (1, 400), "a build with nothing old isn't there");
+        press(&mut p, "j ");
+        assert_eq!(p.total(), (1, 900), "the whole build has its old parts");
+        assert_eq!(press(&mut p, "GK"), Next::Keep(1));
+        p.kept[1] = true;
+        press(&mut p, "nG a");
+        assert!(!p.picked[1]);
+    }
+
+    #[test]
+    fn another_list_keeps_the_picks_the_filter_and_the_place() {
+        let all = some();
+        let mut p = Picker::new(&all[..2], NOW, 30 * DAY_MS, false);
+        press(&mut p, "n/b/\nj ");
+        let mut c = Carry::default();
+        p.leave(&mut c);
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, true);
+        p.resume(&c);
+        assert_eq!(
+            p.picked,
+            [false, true, false, false],
+            "what's new isn't picked"
+        );
+        assert_eq!((p.filter.as_str(), p.at), ("b/", 1));
+    }
+
+    #[test]
+    fn it_says_when_it_deletes_and_every_key_fits_80_columns() {
+        let all = some();
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
+        let screen = |p: &mut Picker| {
+            let mut out = Vec::new();
+            p.draw(&mut out, "/", 80, 24).expect("draws");
+            String::from_utf8(out).expect("text")
+        };
+        let s = screen(&mut p);
+        for key in ["/ find", "to Trash", "K keep", "u undo", "s show", "q quit"] {
+            assert!(s.contains(key), "{key}");
+        }
+        p.delete = true;
+        assert!(screen(&mut p).contains("delete for good"));
+        press(&mut p, "\n");
+        let s = screen(&mut p);
+        assert!(s.contains("for good?") && !s.contains("Trash"));
+        press(&mut p, "xgK");
+        assert!(p.note.is_some(), "a header can't be kept");
+    }
+
+    #[test]
     fn it_draws_at_any_size() {
         let all = some();
-        let mut p = Picker::new(&all, NOW, 30 * DAY_MS);
+        let mut p = Picker::new(&all, NOW, 30 * DAY_MS, false);
         for (w, h) in [(120, 30), (20, 4), (1, 1), (0, 0)] {
             let mut out = Vec::new();
             p.draw(&mut out, "/", w, h).expect("draws");

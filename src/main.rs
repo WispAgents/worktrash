@@ -171,12 +171,13 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
     if going.is_empty() && !gone {
         return;
     }
-    if !args.yes && !std::io::stdin().is_terminal() {
+    let nothing = going.is_empty() && stale(report).next().is_none();
+    if !nothing && !args.yes && !std::io::stdin().is_terminal() {
         fail(1, "not a terminal; pass --yes to remove without asking");
     }
     if going.is_empty() {
         // Nothing but git's records of folders that are gone.
-        if stale(report).next().is_none() || args.yes || ask("drop those records from git") {
+        if nothing || args.yes || ask("drop those records from git") {
             let n = prune_stale(report);
             if n > 0 {
                 tell(
@@ -329,7 +330,7 @@ fn leftover(report: &Report, args: &Args) {
         tell(
             args,
             &format!(
-                "{} left on record: the folder around it is gone too, maybe with a disk that isn't connected. If not, `git worktree prune` in its repository drops it",
+                "{} left on record: the folder around it is gone too, maybe with a disk that isn't connected. If not, `git worktree remove PATH` in its repository drops it",
                 print::count(n, "worktree")
             ),
         );

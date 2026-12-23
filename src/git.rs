@@ -398,19 +398,33 @@ fn clone_holds(dotgit: &Path) -> Option<&'static str> {
     const UNREADABLE: Option<&str> = Some("a repository git can't read is in it");
     let bare = dotgit.file_name().is_none_or(|n| n != ".git");
     let root = if bare { dotgit } else { dotgit.parent()? };
+    // Named outright: git would answer for the repository around it when this one is damaged.
+    let git_dir = format!("--git-dir={}", dotgit.display());
+    let tree = format!("--work-tree={}", root.display());
     let root = root.display().to_string();
     let ask = |args: &[&str]| {
-        let args: Vec<&str> = ["-C", &root].iter().chain(args).copied().collect();
-        git(&args)
+        let mut all = vec!["-C", &root, &git_dir];
+        if !bare {
+            all.push(&tree);
+        }
+        all.extend(args);
+        git(&all)
     };
-    if bare {
-        // A mirror is a copy; in any other one, what was pushed to it may be nowhere else.
-        let mirror = ask(&["config", "--get-regexp", r"^remote\..*\.mirror$"]);
-        return (!mirror.is_some_and(|m| m.trim_end().ends_with("true"))).then_some(WORK);
-    }
     // Its own worktrees stop working without it.
     if std::fs::read_dir(dotgit.join("worktrees")).is_ok_and(|mut d| d.next().is_some()) {
         return Some(WORK);
+    }
+    if bare {
+        // A copy of all its remote has; in any other one, what was pushed to it may be nowhere else.
+        let conf = ask(&["config", "--get-regexp", r"^remote\..*\.(mirror|fetch)$"]);
+        let conf = conf.unwrap_or_default();
+        let copies = conf.lines().any(|l| {
+            l.strip_suffix(".mirror true").is_some_and(|r| {
+                conf.lines()
+                    .any(|l| l == format!("{r}.fetch +refs/*:refs/*"))
+            })
+        });
+        return (!copies).then_some(WORK);
     }
     let status = [
         "status",
@@ -427,14 +441,12 @@ fn clone_holds(dotgit: &Path) -> Option<&'static str> {
     };
     let mut log = vec!["log", "-1", "--format=%H", "HEAD", "--branches"];
     log.extend(["--not", "--remotes"]);
-    if !remotes.is_empty() {
-        // Fetched by its hash, a commit is on no remote branch here.
+    // A tool checks out a tag, or a commit it fetched by its hash, and makes no branch. With one, either may
+    // be nobody's but yours: `git fetch . dev:main` fetches your own.
+    if !remotes.is_empty() && branches.lines().all(|b| b.starts_with('(')) {
+        log.push("--tags");
         if ask(&["rev-parse", "--verify", "--quiet", "FETCH_HEAD"]).is_some() {
             log.push("FETCH_HEAD");
-        }
-        // A tool checks out a tag and makes no branch. On a branch, a tag may be nobody's but yours.
-        if branches.lines().all(|b| b.starts_with('(')) {
-            log.push("--tags");
         }
     }
     let (Some(commits), Some(stash)) = (ask(&log), ask(&["stash", "list"])) else {

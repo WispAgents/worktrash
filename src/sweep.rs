@@ -428,7 +428,7 @@ pub fn remove(item: &Item, how: How, idle_ms: i64, batch: i64) -> Result<Option<
             trash_worktree(r)?
         }
         Source::Folder(f) => {
-            check(f)?;
+            check(f, item.kind == Kind::Shared)?;
             let held = if f.rule.tech == "Rust" {
                 trim::lock(&f.path)?
             } else {
@@ -454,7 +454,7 @@ pub fn remove(item: &Item, how: How, idle_ms: i64, batch: i64) -> Result<Option<
             t?
         }
         Source::Trim(t, f) => {
-            check(f)?;
+            check(f, false)?;
             let _held = trim::lock(&t.target)?;
             // Asked again with every build held off: what was used since the scan isn't old any more.
             let now = trim::read(&t.target, t.before.min(now_ms() - idle_ms));
@@ -495,7 +495,7 @@ pub fn remove(item: &Item, how: How, idle_ms: i64, batch: i64) -> Result<Option<
 }
 
 /// It's still a folder of its own, and still nobody's source.
-fn check(f: &Folder) -> Result<(), String> {
+fn check(f: &Folder, shared: bool) -> Result<(), String> {
     if !std::fs::symlink_metadata(&f.path).is_ok_and(|m| m.is_dir()) {
         return Err("it's gone already".into());
     }
@@ -506,6 +506,10 @@ fn check(f: &Folder) -> Result<(), String> {
     }
     if f.path.join(".git").exists() {
         return Err("it's a checkout of its own now".into());
+    }
+    // Package managers keep clones and worktrees of what they downloaded in their own caches.
+    if shared {
+        return Ok(());
     }
     git::nested(&size::gits_in(&f.path)).map_or(Ok(()), |what| Err(what.into()))
 }

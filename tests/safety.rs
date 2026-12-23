@@ -436,6 +436,22 @@ fn a_clone_in_a_worktree_goes_only_when_its_remote_has_it_all() {
     git(&lib, &["tag", "v1"]);
     clean("a tag nobody has");
 
+    git(&wt, &["clone", "-q", from, lib_s]);
+    git(&lib, &["checkout", "-q", "-b", "dev"]);
+    write(&lib.join("dev.txt"), "dev");
+    commit(&lib);
+    git(&lib, &["fetch", "-q", ".", "dev:main"]);
+    clean("its own commit, fetched from itself");
+
+    // Damaged, git would speak for the worktree around it.
+    git(&wt, &["clone", "-q", from, lib_s]);
+    write(&lib.join(".git/HEAD"), "");
+    clean("a damaged one");
+
+    git(&wt, &["init", "-q", "--bare", lib_s]);
+    git(&lib, &["remote", "add", "--mirror=push", "backup", from]);
+    clean("a repository that is pushed somewhere, some day");
+
     git(&wt, &["clone", "-q", "--bare", from, lib_s]);
     clean("a bare repository someone may have pushed to");
 
@@ -480,4 +496,28 @@ fn a_kept_worktree_that_is_away_stays_on_record() {
     assert!(p.ok(&["keep"]).contains("nothing is there"));
     std::fs::rename(&aside, &wt).expect("back");
     git(&wt, &["status"]);
+}
+
+#[test]
+fn a_shared_cache_may_hold_clones_of_what_it_downloaded() {
+    let p = Place::new("uv");
+    let cache = p.home().join(".cache/uv");
+    let dep = cache.join("git-v0/checkouts/dep");
+    fill(&dep);
+    git(&dep, &["init", "-q", "-b", "main"]);
+    commit(&dep);
+    age(&p.home(), 40);
+    p.ok(&["--clean", "--yes", "--only", "shared"]);
+    assert!(!cache.exists());
+}
+
+#[test]
+fn nothing_to_remove_is_no_question() {
+    let p = Place::new("no-question");
+    let (_, wt) = worktree(&p);
+    p.ok(&["keep", wt.to_str().expect("path")]);
+    std::fs::rename(&wt, p.root.join("aside")).expect("aside");
+    let mut c = p.cmd(&["--clean"]);
+    let out = c.stdin(std::process::Stdio::null()).output();
+    assert!(out.expect("runs").status.success());
 }

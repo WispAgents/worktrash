@@ -1,5 +1,19 @@
 //! worktrash on the command line: search, then a picker (in a terminal), a list, or JSON.
 
+/// `println!`, but a reader that left (`| head -1`) is no reason to stop halfway through a move.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! warn {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod args;
 mod cmds;
 mod mcp;
@@ -20,6 +34,10 @@ fn main() {
     if let Some(code) = cmds::run() {
         std::process::exit(code);
     }
+    // Before the settings: a mistake in them must not hide the help.
+    if args::help() {
+        return;
+    }
     let set = config::load().unwrap_or_else(|e| fail(2, &e));
     let mut args = match args::parse(std::env::args().skip(1), &set) {
         Ok(a) => a,
@@ -31,11 +49,13 @@ fn main() {
     }
     need_git();
     history::tidy();
+    cmds::warn_lost(&set);
     let home = home();
     let tty = std::io::stdout().is_terminal();
     let talk = tty && !args.json;
     let choose = tty && std::io::stdin().is_terminal() && !args.json && !args.list && !args.clean;
     let old_ms = days_ms(args.old_days);
+    let mut carry = pick::Carry::default();
     let (report, now) = loop {
         let options = Options {
             roots: args.roots.iter().map(|r| git::canon(r)).collect(),
@@ -52,10 +72,18 @@ fn main() {
         }
         let shared = args.only.contains(&Kind::Shared);
         if report.items.is_empty() && shared {
-            println!("nothing to clean up here.");
+            say!("nothing to clean up here.");
             return;
         }
-        match pick::run(&report.items, &home, now, old_ms, shared) {
+        match pick::run(
+            &report.items,
+            &home,
+            now,
+            old_ms,
+            shared,
+            args.delete,
+            &mut carry,
+        ) {
             Ok(pick::End::Go(picked)) => {
                 remove_all(&picked, &report, &args, &home);
                 return;
@@ -64,7 +92,7 @@ fn main() {
             Ok(pick::End::Shared) => args.only.push(Kind::Shared),
             Ok(pick::End::Undo) => std::process::exit(cmds::undo(None)),
             Ok(pick::End::Quit) => {
-                println!("nothing removed.");
+                say!("nothing removed.");
                 return;
             }
             Err(e) => fail(
@@ -100,7 +128,7 @@ fn home() -> String {
 }
 
 fn fail(code: i32, why: &str) -> ! {
-    eprintln!("worktrash: {why}");
+    warn!("worktrash: {why}");
     std::process::exit(code)
 }
 
@@ -150,12 +178,13 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
         let bytes = going.iter().map(|i| i.bytes).sum();
         let finals = going.iter().filter(|i| i.is_final()).count();
         if finals > 0 && !args.delete {
-            println!(
+            say!(
                 "{} of them can't go to the Trash: deleted for good.",
                 print::count(finals, "simulator")
             );
         }
-        print!(
+        let _ = write!(
+            std::io::stdout(),
             "{} {} ({})? [y/N] ",
             if args.delete {
                 "delete for good"
@@ -169,7 +198,7 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("nothing removed.");
+            say!("nothing removed.");
             return;
         }
     }
@@ -182,9 +211,9 @@ fn remove_all(items: &[Item], report: &Report, args: &Args, home: &str) {
     let batch = history::new_batch();
     let say = |s: &str| {
         if args.json {
-            eprintln!("{s}");
+            warn!("{s}");
         } else {
-            println!("{s}");
+            say!("{s}");
         }
     };
     let (mut removed, mut bytes, mut branches) = (0usize, 0u64, 0usize);
@@ -252,17 +281,12 @@ fn branch_gone(i: &Item) -> bool {
 
 /// Worktrees whose folder was already gone: only git's record of them is left.
 fn prune_stale(report: &Report) -> usize {
-    let gone: Vec<_> = report
-        .worktrees
-        .iter()
-        .filter(|r| r.standing == Standing::Gone)
-        .collect();
-    let repos: std::collections::BTreeSet<&Path> =
-        gone.iter().map(|r| r.common.as_path()).collect();
-    for c in repos {
-        git::prune(c);
-    }
-    gone.len()
+    let gone = report.worktrees.iter().filter(|r| {
+        // With its parent gone too, it may be on a disk that isn't connected.
+        r.standing == Standing::Gone && !r.kept && r.path.parent().is_some_and(Path::is_dir)
+    });
+    gone.filter(|r| git::drop_record(&r.common, &r.path))
+        .count()
 }
 
 /// Opens the window, when the app is there: beside this binary, on PATH, or in Applications.

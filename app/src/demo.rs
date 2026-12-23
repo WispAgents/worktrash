@@ -311,6 +311,7 @@ fn item(home: &str, now: i64, r: Row, can: Can, why: &str) -> Item {
             bytes: r.3 * MB,
             used_ms,
             touched_ms: used_ms,
+            holds: None,
         }),
         kept: false,
         path,
@@ -470,6 +471,7 @@ pub fn last(s: &mut Ui) {
     use worktrash::history::{Batch, Moved};
     fill(s);
     let moved = |name: &str, bytes| Moved {
+        later: false,
         name: name.into(),
         kind: "builds".into(),
         bytes,

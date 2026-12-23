@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use worktrash::config::{self, Config, Every};
-use worktrash::history::{self, Batch};
-use worktrash::trash::There;
+use worktrash::history::{self, Batch, Moved};
+use worktrash::trash::{Shape, There};
 use worktrash::{ago, git, now_ms, schedule, size, tilde};
 
 use crate::print::count;
@@ -30,6 +30,20 @@ pub fn run() -> Option<i32> {
     let mut it = std::env::args().skip(1);
     let cmd = it.next()?;
     let rest: Vec<String> = it.collect();
+    let known = [
+        "undo", "history", "keep", "unkeep", "schedule", "config", "mcp",
+    ];
+    if known.contains(&cmd.as_str()) && rest.iter().any(|a| a == "-h" || a == "--help") {
+        say!(
+            "{}",
+            if cmd == "schedule" {
+                SCHEDULE_HELP
+            } else {
+                args::HELP
+            }
+        );
+        return Some(0);
+    }
     let done = match cmd.as_str() {
         "undo" => match rest.as_slice() {
             [] => Ok(undo(None)),
@@ -49,6 +63,9 @@ pub fn run() -> Option<i32> {
         "unkeep" if rest.is_empty() => Err("unkeep needs a path".into()),
         "unkeep" => keep(&rest, false),
         "schedule" => plan(&rest),
+        "config" | "mcp" if !rest.is_empty() => {
+            Err(format!("{cmd} takes nothing more, not {}", rest.join(" ")))
+        }
         "config" => settings(),
         "mcp" => {
             need_git();
@@ -58,7 +75,7 @@ pub fn run() -> Option<i32> {
         _ => return None,
     };
     Some(done.unwrap_or_else(|e| {
-        eprintln!("worktrash: {e}");
+        warn!("worktrash: {e}");
         2
     }))
 }
@@ -67,14 +84,14 @@ pub fn run() -> Option<i32> {
 pub fn undo(n: Option<usize>) -> i32 {
     let batch = match (n, history::batches()) {
         (_, Err(e)) => {
-            eprintln!("worktrash: {e}");
+            warn!("worktrash: {e}");
             return 1;
         }
         (None, Ok(_)) => history::last(),
         (Some(n), Ok(all)) => all.into_iter().find(|b| b.n == n),
     };
     let Some(batch) = batch else {
-        eprintln!(
+        warn!(
             "worktrash: {}",
             n.map_or("nothing to undo".into(), |n| format!(
                 "no {n} in the history"
@@ -85,26 +102,40 @@ pub fn undo(n: Option<usize>) -> i32 {
     let home = home();
     let (mut back, mut bytes, mut stuck) = (0, 0, 0);
     for m in &batch.moved {
-        let at = tilde(&m.trashed.from, &home);
-        match history::put_back(&m.trashed) {
+        let at = m.place(&home);
+        match history::put_back(m) {
             Ok(note) => {
                 back += 1;
                 bytes += m.bytes;
                 let note = note.map(|n| format!(" ({n})")).unwrap_or_default();
-                println!("back  {at}{note}");
+                say!("back  {at}{note}");
             }
             Err(e) => {
                 stuck += 1;
-                println!("not   {at} ({e})");
+                say!("not   {at} ({e})");
             }
         }
     }
-    println!(
+    say!(
         "put back {} of {} · {}",
         back,
         count(batch.moved.len(), "folder"),
         size::human(bytes)
     );
+    // The same command again would try the same batch again.
+    if n.is_none() && back == 0 {
+        let all = history::batches().unwrap_or_default();
+        let before = all
+            .iter()
+            .rev()
+            .find(|b| b.n < batch.n && !b.left().is_empty());
+        if let Some(b) = before {
+            say!(
+                "`worktrash undo {}` puts back what was moved before that",
+                b.n
+            );
+        }
+    }
     i32::from(stuck > 0)
 }
 
@@ -112,7 +143,7 @@ fn state(b: &Batch) -> String {
     let left = b.left();
     let unknown = left
         .iter()
-        .any(|m| m.trashed.there() == There::Unknown && m.trashed.at.is_none());
+        .any(|m| m.there() == There::Unknown && m.trashed.at.is_none());
     match left.len() {
         0 => "no longer in the Trash".into(),
         _ if unknown => "in the Recycle Bin, unless you emptied it".into(),
@@ -125,20 +156,27 @@ fn list(json: bool) -> Done {
     let all = history::batches()?;
     if json {
         let rows: Vec<_> = all.iter().map(mcp::batch).collect();
-        println!("{}", serde_json::Value::from(rows));
+        say!("{}", serde_json::Value::from(rows));
         return Ok(0);
     }
     if all.is_empty() {
-        println!("nothing was moved yet.");
+        say!("nothing was moved yet.");
     }
     let now = now_ms();
     for b in all.iter().rev() {
         let bytes = b.moved.iter().map(|m| m.bytes).sum();
-        let mut names: Vec<&str> = b.moved.iter().map(|m| m.name.as_str()).collect();
+        let name = |m: &Moved| {
+            if m.trashed.shape == Shape::Build {
+                format!("{} (old parts)", m.name)
+            } else {
+                m.name.clone()
+            }
+        };
+        let mut names: Vec<String> = b.moved.iter().map(name).collect();
         names.dedup();
         let more = names.len().saturating_sub(4);
         names.truncate(4);
-        println!(
+        say!(
             "{:>4}  {:>5}  {:>7}  {:<11}  {}: {}{}",
             b.n,
             ago(now - b.id),
@@ -159,10 +197,10 @@ fn list(json: bool) -> Done {
 fn kept() -> Done {
     let c = config::load()?;
     if c.keep.is_empty() {
-        println!("nothing is kept yet: `worktrash keep PATH`");
+        say!("nothing is kept yet: `worktrash keep PATH`");
     }
     for p in &c.keep {
-        println!("{}", tilde(p, &home()));
+        say!("{}", tilde(p, &home()));
     }
     Ok(0)
 }
@@ -182,9 +220,17 @@ fn keep(paths: &[String], on: bool) -> Done {
     }
     for p in &full {
         let at = tilde(p, &home());
-        println!(
+        let changed = config::set_kept(p, on)?;
+        if !on {
+            let keep = config::load()?.keep;
+            if let Some(k) = keep.iter().find(|k| p.starts_with(k)) {
+                say!("still kept: {at}, because you keep {}", tilde(k, &home()));
+                continue;
+            }
+        }
+        say!(
             "{}",
-            match (config::set_kept(p, on)?, on) {
+            match (changed, on) {
                 (true, true) => format!("always kept: {at}"),
                 (false, true) => format!("already kept: {at}"),
                 (true, false) => format!("no longer kept: {at}"),
@@ -202,10 +248,6 @@ fn plan(rest: &[String]) -> Done {
     let mut every = None;
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-h" | "--help" => {
-                println!("{SCHEDULE_HELP}");
-                return Ok(0);
-            }
             "run" if rest.len() == 1 => {
                 need_git();
                 schedule::run_and_tell()?;
@@ -234,16 +276,32 @@ fn plan(rest: &[String]) -> Done {
     }
     if let Some(e) = every {
         c.schedule.every = e;
-        // The job first: settings must never say it runs when it doesn't.
-        schedule::apply(&c)?;
     } else if c != was && c.schedule.every.is_none() {
         return Err("say how often too: daily, weekly or monthly".into());
     }
-    if c != was {
-        config::save(&c)?;
+    if c != was || every.is_some() {
+        let new = c.schedule.clone();
+        c = config::update(|c| {
+            c.schedule = new;
+            // The job first: settings must never say it runs when it doesn't.
+            if every.is_some() {
+                schedule::apply(c)?;
+            }
+            Ok(())
+        })?;
     }
-    println!("{}", say_plan(&c));
+    say!("{}", say_plan(&c));
     Ok(0)
+}
+
+/// A kept path that isn't there keeps nothing: a typo, or a disk that isn't connected.
+pub fn warn_lost(c: &Config) {
+    for p in c.lost() {
+        warn!(
+            "worktrash: you keep {}, but nothing is there",
+            tilde(p, &home())
+        );
+    }
 }
 
 fn say_plan(c: &Config) -> String {
@@ -252,7 +310,7 @@ fn say_plan(c: &Config) -> String {
         return "nothing runs by itself: `worktrash schedule weekly`".into();
     };
     format!(
-        "{} at 10:00, {} what nobody used for {} days{}.",
+        "{} at 10:00, {} what nobody used for {}{}.",
         match e {
             Every::Day => "every day",
             Every::Week => "every Monday",
@@ -263,7 +321,7 @@ fn say_plan(c: &Config) -> String {
         } else {
             "say how much could go of"
         },
-        s.old_days,
+        config::days(s.old_days),
         if s.below > 0 {
             format!(", when less than {}% of the disk is free", s.below)
         } else {
@@ -273,9 +331,10 @@ fn say_plan(c: &Config) -> String {
 }
 
 fn settings() -> Done {
-    let c = config::load()?;
     let f = config::file()?;
     let home = home();
+    say!("{}\n", tilde(&f, &home));
+    let c = config::load()?;
     let paths = |v: &[PathBuf], none: &str| {
         if v.is_empty() {
             return none.to_string();
@@ -283,13 +342,13 @@ fn settings() -> Done {
         let of = |p: &PathBuf| tilde(Path::new(p), &home);
         v.iter().map(of).collect::<Vec<_>>().join(", ")
     };
-    println!("{}\n", tilde(&f, &home));
-    println!("folder    {}", paths(&c.folders, "~"));
-    println!("keep      {}", paths(&c.keep, "nothing"));
-    println!("depth     {}", c.depth);
-    println!("idle      {} days", c.idle_days);
-    println!("old       {} days", c.old_days);
-    println!("shared    {}", if c.shared { "yes" } else { "no" });
-    println!("schedule  {}", say_plan(&c));
+    say!("folder    {}", paths(&c.folders, "~"));
+    say!("keep      {}", paths(&c.keep, "nothing"));
+    say!("depth     {}", c.depth);
+    say!("idle      {}", config::days(c.idle_days));
+    say!("old       {}", config::days(c.old_days));
+    say!("shared    {}", if c.shared { "yes" } else { "no" });
+    say!("schedule  {}", say_plan(&c));
+    warn_lost(&c);
     Ok(0)
 }

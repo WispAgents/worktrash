@@ -4,9 +4,36 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// `git`, about the repository we name. Git sets these for its hooks and aliases, and with them it would
+/// answer every question about the repository it was called from.
+pub(crate) fn command() -> Command {
+    clean("git")
+}
+
+fn clean(program: &str) -> Command {
+    let mut c = Command::new(program);
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+
 /// Runs git with the given arguments and returns stdout when it exits 0.
 fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = command()
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -20,7 +47,7 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn git_ok(args: &[&str]) -> bool {
-    Command::new("git")
+    command()
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -156,7 +183,7 @@ fn squashed_into(gd: &str, head: &str, target: &str) -> bool {
     if tree == base_tree {
         return true; // the branch's commits add up to no change at all
     }
-    let out = Command::new("git")
+    let out = command()
         .args([
             gd,
             "commit-tree",
@@ -192,6 +219,7 @@ pub fn folder_only(common_dir: &Path, path: &Path, branch: Option<&str>) -> Opti
         "status",
         "--porcelain",
         "--untracked-files=normal",
+        "--ignore-submodules=none",
     ])?;
     let changed =
         u32::try_from(status.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(u32::MAX);
@@ -300,7 +328,7 @@ pub fn delete_branch(common_dir: &Path, branch: &str) -> bool {
 /// Open and ended pull requests by head branch, from the `gh` CLI when it's installed and signed in.
 /// Empty when it isn't: then a merge is read from git alone.
 pub fn pull_requests(repo_root: &Path) -> Vec<(String, u32, String)> {
-    let out = Command::new("gh")
+    let out = clean("gh")
         .args([
             "pr",
             "list",
@@ -343,7 +371,7 @@ pub fn worktree_gitdir(path: &Path) -> Option<PathBuf> {
 /// `git worktree remove` without --force: git itself refuses anything dirty.
 pub fn remove(common_dir: &Path, path: &Path) -> Result<(), String> {
     let gd = format!("--git-dir={}", common_dir.display());
-    let out = Command::new("git")
+    let out = command()
         .args([&gd, "worktree", "remove", &path.display().to_string()])
         .stdin(Stdio::null())
         .output()
@@ -355,9 +383,62 @@ pub fn remove(common_dir: &Path, path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn prune(common_dir: &Path) -> bool {
+/// Drops git's record of one worktree whose folder is gone. Never `git worktree prune`: that drops every
+/// record whose folder isn't there right now, also of one on a disk that isn't connected.
+pub fn drop_record(common_dir: &Path, path: &Path) -> bool {
     let gd = format!("--git-dir={}", common_dir.display());
-    git_ok(&[&gd, "worktree", "prune"])
+    !path.exists() && git_ok(&[&gd, "worktree", "remove", &path.display().to_string()])
+}
+
+/// Whether a clone holds anything its remotes don't: changes, commits or a stash. A tool's own clones
+/// (`deps/phoenix`, `.build/checkouts/…`) don't.
+fn clone_holds_work(root: &Path) -> bool {
+    let root = root.display().to_string();
+    let empty = |args: &[&str]| {
+        let args: Vec<&str> = ["-C", &root].iter().chain(args).copied().collect();
+        git(&args).is_some_and(|o| o.is_empty())
+    };
+    !(empty(&["status", "--porcelain", "--ignore-submodules=none"])
+        && empty(&[
+            "log",
+            "-1",
+            "--format=%H",
+            "HEAD",
+            "--branches",
+            "--not",
+            "--remotes",
+            "--tags",
+        ])
+        && empty(&["stash", "list"]))
+}
+
+/// What a folder would take along, from the `.git`s found in it: another worktree, or a clone with work.
+pub fn nested(gits: &[PathBuf]) -> Option<&'static str> {
+    gits.iter().find_map(|g| {
+        // A submodule's `.git` is a file that names a folder in the outer repository's `modules`.
+        let submodule = || {
+            std::fs::read_to_string(g).is_ok_and(|t| {
+                let to = t.trim().trim_start_matches("gitdir:").trim();
+                Path::new(to)
+                    .components()
+                    .any(|c| c.as_os_str() == "modules")
+                    && dirs_from_dotgit_file(g).is_none()
+            })
+        };
+        if g.is_dir() || submodule() {
+            return clone_holds_work(g.parent()?).then_some("a repository with work is in it");
+        }
+        Some("another worktree is in it")
+    })
+}
+
+/// The kind of folder git keeps submodules' own commits in: only this worktree has those.
+pub fn has_submodules(path: &Path) -> bool {
+    worktree_gitdir(path).is_none_or(|g| g.join("modules").exists())
+}
+
+pub fn locked(path: &Path) -> bool {
+    worktree_gitdir(path).is_none_or(|g| g.join("locked").exists())
 }
 
 /// From a worktree's `.git` file, the per-worktree git dir and the repo's common dir.

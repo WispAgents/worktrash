@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use worktrash::config;
@@ -12,7 +13,7 @@ use worktrash::policy::DAY_MS;
 use worktrash::rules::Kind;
 use worktrash::sweep::{self, Can, How, Item, Options, days_ms};
 use worktrash::trash::There;
-use worktrash::{now_ms, size};
+use worktrash::{git, now_ms, size};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -59,7 +60,7 @@ fn answer(line: &str, known: &mut Known) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "worktrash", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Finds what work left on disk and can be made again: finished git worktrees, dependencies, builds, caches. Call `find`, then `trash` with ids from it. Everything goes to the Trash and `undo` puts it back. To clean up after yourself, `find` with your repository's path and idle_days 0.",
+                "instructions": "Finds what work left on disk and can be made again: finished git worktrees, dependencies, builds, caches. Call `find`, then `trash` with ids from it. Everything goes to the Trash and `undo` puts it back. To clean up after yourself, `find` with `paths` set to your repository and idle_days 0.",
             })
         }
         Some("ping") => json!({}),
@@ -67,6 +68,10 @@ fn answer(line: &str, known: &mut Known) -> Option<Value> {
         Some("tools/call") => {
             let args = &params["arguments"];
             let done = match params["name"].as_str() {
+                Some(name) if unknown(name, args).is_some() => Err(format!(
+                    "{name} has no argument {}",
+                    unknown(name, args).unwrap_or_default()
+                )),
                 Some("find") => find(args, known),
                 Some("trash") => trash(args, known),
                 Some("undo") => undo(args),
@@ -94,10 +99,10 @@ fn tools() -> Value {
             "description": "List what can be made again: finished git worktrees, node_modules and the like, builds, old parts of Cargo builds still in use (trims), caches. Biggest first. Changes nothing.",
             "inputSchema": {"type": "object", "properties": {
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Folders to look in. Default: the user's own settings, or the home folder (slower)."},
-                "kinds": {"type": "array", "items": {"type": "string", "enum": kinds}, "description": "Default: all but shared (package caches, simulators, emulators)."},
+                "kinds": {"type": "array", "items": {"type": "string", "enum": kinds}, "description": "Default: all but shared. shared (package caches, simulators, emulators) only works when the user turned it on in the settings."},
                 "old_days": {"type": "number", "description": "`suggested` marks what nobody used for this long. Default 30."},
-                "idle_days": {"type": "number", "description": "Anything touched more recently is in use and can't go. Default 1. Use 0 only for what you made yourself and are done with."},
-                "limit": {"type": "integer", "description": "How many to list. Default 50."}
+                "idle_days": {"type": "number", "description": "Anything touched more recently is in use and can't go. Default 1. Less than the user's own setting only works together with `paths` in the repository you work in: for what you made yourself and are done with."},
+                "limit": {"type": "integer", "minimum": 1, "description": "How many to list. Default 50."}
             }},
             "annotations": {"readOnlyHint": true}
         },
@@ -126,6 +131,27 @@ fn tools() -> Value {
     ])
 }
 
+/// An argument the tool doesn't have: a misspelt `idle_day` must not go by unseen.
+fn unknown(tool: &str, args: &Value) -> Option<String> {
+    let tools = tools();
+    let tool = tools.as_array()?.iter().find(|t| t["name"] == tool)?;
+    let has = &tool["inputSchema"]["properties"];
+    args.as_object()?
+        .keys()
+        .find(|k| has.get(k.as_str()).is_none())
+        .cloned()
+}
+
+/// Whether it's in a repository, and not one the whole home folder is.
+fn in_a_repo(p: &Path) -> bool {
+    let p = git::canon(p);
+    let home = worktrash::home().map(|h| git::canon(&h));
+    !home.is_some_and(|h| h.starts_with(&p))
+        && p.ancestors()
+            .take_while(|a| !worktrash::home().is_some_and(|h| git::canon(&h).starts_with(a)))
+            .any(|a| a.join(".git").exists())
+}
+
 /// A list of strings among the arguments. None: it isn't there.
 fn strings(a: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
     if a[key].is_null() {
@@ -150,8 +176,15 @@ fn days(a: &Value, key: &str) -> Result<Option<i64>, String> {
 }
 
 fn find(a: &Value, known: &mut Known) -> Result<Value, String> {
-    let mut o = Options::from(&config::load()?);
-    if let Some(paths) = strings(a, "paths")? {
+    let c = config::load()?;
+    let paths = strings(a, "paths")?;
+    let roots = if paths.is_some() {
+        Vec::new()
+    } else {
+        c.roots()?
+    };
+    let mut o = Options::new(&c, roots);
+    if let Some(paths) = paths {
         o.roots = paths.iter().map(|p| config::full(p)).collect();
         if let Some(p) = o.roots.iter().find(|p| !p.is_absolute() || !p.is_dir()) {
             return Err(format!("not a whole path to a folder: {}", p.display()));
@@ -162,12 +195,25 @@ fn find(a: &Value, known: &mut Known) -> Result<Value, String> {
             .iter()
             .map(|k| Kind::from_id(k).ok_or_else(|| format!("no such kind: {k}")))
             .collect::<Result<_, _>>()?;
+        if o.kinds.contains(&Kind::Shared) && !c.shared {
+            return Err("shared is off in the user's settings: `shared = yes` turns it on".into());
+        }
     }
     o.old_ms = days(a, "old_days")?.unwrap_or(o.old_ms);
-    o.idle_ms = days(a, "idle_days")?.unwrap_or(o.idle_ms);
-    let limit = a["limit"]
-        .as_u64()
-        .map_or(50, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    if let Some(idle) = days(a, "idle_days")? {
+        if idle < o.idle_ms && (a["paths"].is_null() || !o.roots.iter().all(|p| in_a_repo(p))) {
+            return Err(format!(
+                "idle_days under the user's own ({}) needs `paths` in the repository you work in",
+                c.idle_days
+            ));
+        }
+        o.idle_ms = idle;
+    }
+    let limit = match a["limit"].as_u64() {
+        None if a["limit"].is_null() => 50,
+        Some(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
+        _ => return Err("limit must be a whole number from 1".into()),
+    };
     let r = sweep::sweep(&o, &|_| {});
     let now = now_ms();
     let items: Vec<&Item> = r.items.iter().filter(|i| i.bytes > 0).collect();
@@ -245,6 +291,9 @@ fn trash(a: &Value, known: &mut Known) -> Result<Value, String> {
             Err(why) => kept.push(json!({"id": id, "why": why})),
         }
     }
+    if moved.is_empty() {
+        return Err(json!({"moved": moved, "not_moved": kept}).to_string());
+    }
     Ok(json!({
         "moved": moved,
         "size": size::human(bytes),
@@ -265,15 +314,21 @@ fn undo(a: &Value) -> Result<Value, String> {
         .moved
         .iter()
         .map(|m| {
-            let r = history::put_back(&m.trashed);
+            let r = history::put_back(m);
             json!({
                 "path": m.trashed.from.display().to_string(),
+                "kind": m.kind,
                 "back": r.is_ok(),
                 "note": r.unwrap_or_else(Some),
             })
         })
         .collect();
-    Ok(json!({"batch": b.n, "items": rows}))
+    let none = rows.iter().all(|r| r["back"] == false);
+    let answer = json!({"batch": b.n, "items": rows});
+    if none {
+        return Err(answer.to_string());
+    }
+    Ok(answer)
 }
 
 /// A batch of the history, as JSON.
@@ -287,7 +342,7 @@ pub fn batch(b: &Batch) -> Value {
                 "project": m.name,
                 "kind": m.kind,
                 "bytes": m.bytes,
-                "in_trash": match m.trashed.there() {
+                "in_trash": match m.there() {
                     There::Yes => json!(true),
                     There::No => json!(false),
                     There::Unknown => Value::Null,

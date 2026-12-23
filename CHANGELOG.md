@@ -16,6 +16,12 @@
   `--only worktrees,deps,builds,caches`.
 - **Changed**: `worktrash undo`, `history`, `keep`, `unkeep`, `schedule`, `config` and `mcp` are commands now. For a folder
   of that name, write `./undo`.
+- **Fixed**: a worktree that holds another worktree in an ignored folder (`.claude/worktrees`), a clone with work, or
+  submodules now stays. So does a build folder that is a checkout itself, like a `dist` for a pages branch.
+- **Fixed**: cleaning no longer drops git's records of worktrees on a disk that isn't connected.
+- **Fixed**: a Cargo build folder counts as used when Cargo last built in it, and never goes during a build.
+- **Fixed**: run from a git hook or alias, it asked the calling repository about everything.
+- **Fixed**: the picker said "to the Trash" with `--delete` too.
 - **Fixed**: looking at a folder inside a repository now asks that repository's git too, so tracked files there are never
   taken for output.
 

@@ -19,15 +19,18 @@ const MOVE: Spring = Spring::new(0.55, 0.12);
 /// The kinds: what each colour means, and a switch for all of it.
 pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
     let roomy = w > 700.0;
+    let there = |k: &Kind| {
+        s.all.iter().any(|e| {
+            e.at == At::Disk && e.item.can() != Can::Stay && e.item.bytes > 0 && e.item.kind == *k
+        })
+    };
+    let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(there).collect();
+    // Six kinds with their sizes need more room than the window has at its usual width.
+    let sizes = roomy && (kinds.len() < 5 || w > 1080.0);
     let mut r = row().gap(if roomy { 20.0 } else { 14.0 }).items_center();
-    for k in Kind::ALL {
+    for k in kinds {
         let kind = Some(k);
         let (_, bytes) = s.shown(k);
-        if !s.all.iter().any(|e| {
-            e.at == At::Disk && e.item.can() != Can::Stay && e.item.bytes > 0 && e.item.kind == k
-        }) {
-            continue;
-        }
         let name = row()
             .key(format!("legend-{}", k.id()))
             .help(format!("Pick all {}", k.title().to_lowercase()));
@@ -37,11 +40,15 @@ pub fn legend(s: &Ui, look: &Look, w: f32) -> El {
                 .items_center()
                 .child(switch_box(s, look, kind))
                 .child(
-                    text(k.title())
-                        .font(body(13.0, 600.0))
-                        .color(switch_ink(s, look, kind)),
+                    text(match k {
+                        Kind::Trim => "Old parts",
+                        Kind::Shared => "Shared",
+                        k => k.title(),
+                    })
+                    .font(body(13.0, 600.0))
+                    .color(switch_ink(s, look, kind)),
                 )
-                .child(if roomy && bytes > 0 {
+                .child(if sizes && bytes > 0 {
                     text(size::human(bytes))
                         .font(body(13.0, 400.0))
                         .color(look.dim())
@@ -192,9 +199,12 @@ fn words(first: &Entry, t: &Tile, bytes: u64, ink: Color, on: bool, busy: bool) 
     if big {
         let under = match (&folder, first.item.kind) {
             _ if !alone => String::new(),
+            (_, Kind::Trim) => "old parts of its build".into(),
+            // Its name says it already.
+            (_, Kind::Shared) => first.item.why().into(),
             (Some(f), k) if k != Kind::Worktree && busy => format!("{f}, in use today"),
             (Some(f), k) if k != Kind::Worktree => f.clone(),
-            _ => first.item.why.clone(),
+            _ => first.item.why().into(),
         };
         c = c.child(
             text(under)

@@ -121,7 +121,8 @@ old = 30
 shared = yes
 ```
 
-Comments go on lines of their own, starting with `#`. A line it can't read stops it from removing anything.
+Comments go on lines of their own, starting with `#`. A line it can't read stops it from removing anything, and it says so
+when a folder you keep isn't there.
 
 ### For coding agents
 
@@ -130,7 +131,9 @@ claude mcp add worktrash -- worktrash mcp
 ```
 
 Any agent that speaks MCP can then `find` what can go, `trash` it, and `undo`. It can only move what `find` gave it, never
-what's in use, holds work or can't be put back, and it can't delete for good.
+what's in use, holds work or can't be put back, and it can't delete for good. To clean up after itself, it can count things
+as unused sooner than your settings do, but only inside the repository it names. Shared caches are out of its reach unless
+your settings turn them on.
 
 ## What it finds
 
@@ -149,6 +152,7 @@ what's in use, holds work or can't be put back, and it can't delete for good.
 virtual environment by its `pyvenv.cfg`. On top of that:
 
 - a folder with one file tracked by git is source, and never listed;
+- a folder that is a checkout itself, or holds another worktree or a clone with work your remotes don't have, stays;
 - everyday words (`dist`, `build`, `bin`, `out`) count only when git ignores them;
 - symlinks are never followed, and other apps' own folders (`~/Library`, editor extensions, global
   packages, `.app` bundles) are left alone, but for Xcode's DerivedData and what `--shared` lists;
@@ -179,6 +183,8 @@ start any more, counts as old.
 - it was touched in the last day (`--idle`): someone, or some agent, is probably still in it;
 - its branch has an open pull request;
 - it's locked (`git worktree lock`);
+- another worktree is somewhere inside it, or a clone with work of its own;
+- it has submodules: their commits may be nowhere else;
 - another tool manages it: Conductor's workspaces, and wisp's own folders (wisp cleans those itself).
 
 **When it goes:**
@@ -186,7 +192,7 @@ start any more, counts as old.
 - only the folder goes, to the Trash (with `--delete`: `git worktree remove`, never `--force`). The branch
   stays: `git worktree add <path> <branch>` brings it back;
 - each folder is checked again right before it goes, and one that changed since the scan stays;
-- entries for folders already deleted by hand are pruned (`git worktree prune`);
+- git's records of worktrees you deleted by hand are dropped, but not those on a disk that isn't connected;
 - with `--branches`, a branch is deleted only when the default branch already has all of its commits.
 
 The STATE column says why: `3 uncommitted files`, `commits off its branch`, `PR #12 open`,

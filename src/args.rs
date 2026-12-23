@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use worktrash::config::Config;
 use worktrash::rules::Kind;
 
-const HELP: &str = "worktrash: what your work left on disk and can be made again
+pub const HELP: &str = "worktrash: what your work left on disk and can be made again
 
 USAGE
   worktrash [PATH...] [OPTIONS]
@@ -65,6 +65,19 @@ pub struct Args {
     pub depth: usize,
 }
 
+/// Prints the help or the version when asked for. Returns whether it did.
+pub fn help() -> bool {
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "-h" | "--help" => say!("{HELP}"),
+            "-V" | "--version" => say!("worktrash {}", env!("CARGO_PKG_VERSION")),
+            _ => continue,
+        }
+        return true;
+    }
+    false
+}
+
 pub fn parse(args: impl Iterator<Item = String>, c: &Config) -> Result<Args, String> {
     let mut shared = c.shared;
     let mut only = None;
@@ -104,14 +117,6 @@ pub fn parse(args: impl Iterator<Item = String>, c: &Config) -> Result<Args, Str
                     .parse()
                     .map_err(|_| format!("--depth: not a number: {v}"))?;
             }
-            "-h" | "--help" => {
-                println!("{HELP}");
-                std::process::exit(0);
-            }
-            "-V" | "--version" => {
-                println!("worktrash {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
             p => a.roots.push(PathBuf::from(p)),
         }
@@ -125,16 +130,7 @@ pub fn parse(args: impl Iterator<Item = String>, c: &Config) -> Result<Args, Str
         a.only = only;
     }
     if a.roots.is_empty() {
-        a.roots.clone_from(&c.folders);
-        // A disk that isn't plugged in today is no mistake.
-        a.roots.retain(|r| r.is_dir());
-        if a.roots.is_empty() && !c.folders.is_empty() {
-            return Err("none of the folders in the settings is there".into());
-        }
-    }
-    if a.roots.is_empty() {
-        a.roots
-            .push(worktrash::home().ok_or("no home folder: pass a path to scan")?);
+        a.roots = c.roots()?;
     }
     match a.roots.iter().find(|r| !r.is_dir()) {
         Some(r) => Err(format!("not a folder: {}", r.display())),

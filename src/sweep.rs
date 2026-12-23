@@ -12,7 +12,7 @@ use crate::rules::{Kind, Rule};
 use crate::trash::{self, Shape, Trashed};
 use crate::trim::{self, Trim};
 use crate::worktrees::{self, RepoInfo, Row};
-use crate::{git, now_ms, par_map, scan, shared};
+use crate::{git, now_ms, par_map, scan, shared, size};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -36,12 +36,9 @@ pub fn days_ms(days: f64) -> i64 {
     (days * DAY_MS as f64) as i64
 }
 
-impl From<&Config> for Options {
-    fn from(c: &Config) -> Options {
-        let mut roots = c.folders.clone();
-        if roots.is_empty() {
-            roots.extend(crate::home().map(|h| git::canon(&h)));
-        }
+impl Options {
+    /// What the settings say, looking in `roots`.
+    pub fn new(c: &Config, roots: Vec<PathBuf>) -> Options {
         let mut kinds = Kind::USUAL.to_vec();
         if c.shared {
             kinds.push(Kind::Shared);
@@ -147,7 +144,7 @@ pub fn sweep(o: &Options, tell: &(dyn Fn(Event) + Sync)) -> Report {
     };
     let measure = |c: &scan::Candidate| {
         let Some(f) = folders::look(c) else { return };
-        if trims(f.rule) {
+        if trims(f.rule) && f.holds.is_none() {
             let mut t = trim::read(&f.path, now - o.idle_ms);
             t.before = now - o.old_ms.max(o.idle_ms);
             if t.parts.iter().map(|p| p.bytes).sum::<u64>() >= folders::SMALLEST {
@@ -256,8 +253,16 @@ fn from_folder(f: Folder, now: i64, idle_ms: i64) -> Item {
         tech: f.rule.tech,
         bytes: f.bytes,
         used_ms: f.used_ms,
-        can: if used { Can::InUse } else { Can::Go },
-        why: if used { "in use".into() } else { String::new() },
+        can: match f.holds {
+            Some(_) => Can::Stay,
+            None if used => Can::InUse,
+            None => Can::Go,
+        },
+        why: match f.holds {
+            Some(what) => what.into(),
+            None if used => "in use".into(),
+            None => String::new(),
+        },
         back: f.rule.back.into(),
         kept: false,
         source: Source::Folder(f),
@@ -424,21 +429,35 @@ pub fn remove(item: &Item, how: How, idle_ms: i64, batch: i64) -> Result<Option<
         }
         Source::Folder(f) => {
             check(f)?;
-            if folders::touched_ms(&f.path) > f.touched_ms {
+            let held = if f.rule.tech == "Rust" {
+                trim::lock(&f.path)?
+            } else {
+                Vec::new()
+            };
+            let used = folders::used_ms(&f.path, &f.project, f.repo.as_deref());
+            if folders::touched(f.rule, &f.path) > f.touched_ms || used > f.used_ms {
                 return Err("used since the scan".into());
+            }
+            if cfg!(windows) {
+                drop(held); // an open file would hold its folder
             }
             if how == How::Delete {
                 return std::fs::remove_dir_all(&f.path)
                     .map(|()| None)
                     .map_err(|e| e.to_string());
             }
-            trash::put(&f.path)?
+            // The folder it was in looks no more used than before: what's beside it may be next.
+            let up = f.path.parent().unwrap_or(&f.path);
+            let dates = trim::Dates::of(up, std::iter::once(&f.path));
+            let t = trash::put(&f.path);
+            dates.restore();
+            t?
         }
         Source::Trim(t, f) => {
             check(f)?;
             let _held = trim::lock(&t.target)?;
             // Asked again with every build held off: what was used since the scan isn't old any more.
-            let now = trim::read(&t.target, t.before);
+            let now = trim::read(&t.target, t.before.min(now_ms() - idle_ms));
             let paths: Vec<PathBuf> = now.parts.iter().flat_map(|p| p.paths.clone()).collect();
             if paths.is_empty() {
                 return Err("nothing old is left in it".into());
@@ -465,6 +484,7 @@ pub fn remove(item: &Item, how: How, idle_ms: i64, batch: i64) -> Result<Option<
         kind: item.kind.id().into(),
         bytes: item.bytes,
         trashed,
+        later: false,
     };
     if let Err(e) = history::write(batch, &moved) {
         // Most likely the disk is full, which is why someone is here. It did move, and can be undone from
@@ -484,14 +504,33 @@ fn check(f: &Folder) -> Result<(), String> {
     {
         return Err("git tracks files in it now".into());
     }
-    Ok(())
+    if f.path.join(".git").exists() {
+        return Err("it's a checkout of its own now".into());
+    }
+    git::nested(&size::gits_in(&f.path)).map_or(Ok(()), |what| Err(what.into()))
 }
 
 fn still(r: &Row, idle_ms: i64) -> Result<(), String> {
     let same = git::folder_only(&r.common, &r.path, r.branch.as_deref()) == Some(0)
         && now_ms() - worktrees::touched_ms(&r.path) >= idle_ms;
-    same.then_some(())
-        .ok_or_else(|| "changed since the scan".into())
+    if !same {
+        return Err("changed since the scan".into());
+    }
+    if git::locked(&r.path) {
+        return Err("locked".into());
+    }
+    if let Some(what) = worktrees::takes_along(&r.path) {
+        return Err(what.into());
+    }
+    // A window can stay open for days; someone may have opened a pull request since.
+    if let Some(b) = r.branch.as_ref().filter(|_| now_ms() - r.read_ms > 600_000)
+        && let Some((_, n, _)) = git::pull_requests(&r.repo)
+            .iter()
+            .find(|(h, _, state)| h == b && state == "OPEN")
+    {
+        return Err(format!("PR #{n} open"));
+    }
+    Ok(())
 }
 
 fn trash_worktree(r: &Row) -> Result<Trashed, String> {
@@ -524,9 +563,7 @@ fn delete_parts(base: &Path, paths: &[PathBuf]) -> Result<(), String> {
 /// Forgets a trashed worktree in its repository, so its branch is free again. Only once it won't be put
 /// back: the record is what makes it a checkout.
 pub fn forget(item: &Item) {
-    if let Source::Worktree(r, _) = &item.source
-        && !r.path.exists()
-    {
-        git::prune(&r.common);
+    if let Source::Worktree(r, _) = &item.source {
+        git::drop_record(&r.common, &r.path);
     }
 }

@@ -1,7 +1,7 @@
 //! What was moved to the Trash, written down as it happens, so it can come back after the window or the
 //! terminal is long closed.
 
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -16,6 +16,28 @@ pub struct Moved {
     pub kind: String,
     pub bytes: u64,
     pub trashed: Trashed,
+    /// It went back and was moved again: the later batch has it now.
+    pub later: bool,
+}
+
+impl Moved {
+    pub fn there(&self) -> There {
+        if self.later {
+            There::No
+        } else {
+            self.trashed.there()
+        }
+    }
+
+    /// `~/code/app/target (old parts)`, given the home folder.
+    pub fn place(&self, home: &str) -> String {
+        let p = crate::tilde(&self.trashed.from, home);
+        if self.trashed.shape == Shape::Build {
+            format!("{p} (old parts)")
+        } else {
+            p
+        }
+    }
 }
 
 /// What one `enter`, click or run moved.
@@ -33,7 +55,7 @@ impl Batch {
     pub fn left(&self) -> Vec<&Moved> {
         self.moved
             .iter()
-            .filter(|m| m.trashed.there() != There::No)
+            .filter(|m| m.there() != There::No)
             .collect()
     }
 
@@ -41,7 +63,7 @@ impl Batch {
     pub fn returns(&self) -> bool {
         self.moved
             .iter()
-            .any(|m| m.trashed.at.is_some() && m.trashed.there() != There::No)
+            .any(|m| m.trashed.at.is_some() && m.there() != There::No)
     }
 }
 
@@ -59,7 +81,7 @@ pub fn new_batch() -> i64 {
 
 pub fn write(batch: i64, m: &Moved) -> Result<(), String> {
     let t = &m.trashed;
-    let line = json!({
+    let mut line = json!({
         "batch": batch,
         "name": m.name,
         "kind": m.kind,
@@ -74,17 +96,29 @@ pub fn write(batch: i64, m: &Moved) -> Result<(), String> {
             "branch": r.branch,
             "record": path(&r.record)?,
         }))).transpose()?,
-    });
+    })
+    .to_string();
+    line.push('\n');
     let f = file()?;
     let say = |e: std::io::Error| format!("can't write {}: {e}", f.display());
     std::fs::create_dir_all(config::dir()?).map_err(say)?;
-    // One write per line, so two worktrashes at once don't mix theirs.
-    std::fs::File::options()
+    let mut o = std::fs::File::options()
         .create(true)
+        .read(true)
         .append(true)
         .open(&f)
-        .and_then(|mut o| o.write_all(format!("{line}\n").as_bytes()))
-        .map_err(say)
+        .map_err(say)?;
+    // A line cut short by a full disk must not swallow this one.
+    let mut end = *b"\n";
+    if o.metadata().map_err(say)?.len() > 0 {
+        o.seek(SeekFrom::End(-1)).map_err(say)?;
+        o.read_exact(&mut end).map_err(say)?;
+    }
+    if end != *b"\n" {
+        line.insert(0, '\n');
+    }
+    // One write per line, so two worktrashes at once don't mix theirs.
+    o.write_all(line.as_bytes()).map_err(say)
 }
 
 fn path(p: &Path) -> Result<&str, String> {
@@ -125,6 +159,7 @@ fn read_line(l: &str) -> Option<(i64, Moved)> {
                 mark,
                 tree,
             },
+            later: false,
         },
     ))
 }
@@ -138,7 +173,14 @@ pub fn batches() -> Result<Vec<Batch>, String> {
         Err(e) => return Err(format!("can't read {}: {e}", f.display())),
     };
     let mut out: Vec<Batch> = Vec::new();
-    for (id, m) in text.lines().filter_map(read_line) {
+    let mut lines: Vec<(i64, Moved)> = text.lines().filter_map(read_line).collect();
+    // The same folder in the same place, moved twice: only the last move says where it is.
+    let mut seen = std::collections::HashSet::new();
+    for (_, m) in lines.iter_mut().rev() {
+        let t = &m.trashed;
+        m.later = t.at.is_some() && t.mark.is_some() && !seen.insert((t.at.clone(), t.mark));
+    }
+    for (id, m) in lines {
         if let Some(b) = out.iter_mut().find(|b| b.id == id) {
             b.moved.push(m);
         } else {
@@ -202,18 +244,27 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let dest = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
+        let kind = e.file_type()?;
+        if kind.is_dir() {
             std::fs::create_dir_all(&dest)?;
             copy(&e.path(), &dest)?;
-        } else {
+        } else if kind.is_file() || kind.is_symlink() {
             std::fs::copy(e.path(), &dest)?;
-        }
+        } // else a socket a running git left there
     }
     Ok(())
 }
 
 /// Puts one thing back. A worktree is a checkout again; Some says when it isn't on its branch.
-pub fn put_back(t: &Trashed) -> Result<Option<String>, String> {
+pub fn put_back(m: &Moved) -> Result<Option<String>, String> {
+    if m.later {
+        return Err("it came back, and was moved again later".into());
+    }
+    put_back_one(&m.trashed)
+}
+
+/// Puts back what this program moved itself just now.
+pub fn put_back_one(t: &Trashed) -> Result<Option<String>, String> {
     let Some(tree) = &t.tree else {
         return trash::put_back(t).map(|()| None);
     };
@@ -232,7 +283,9 @@ pub fn put_back(t: &Trashed) -> Result<Option<String>, String> {
 fn attach(path: &Path, tree: &Tree) -> Result<Option<String>, String> {
     let dotgit = path.join(".git");
     let known = git::worktree_gitdir(path).is_some_and(|g| {
-        std::fs::read_to_string(g.join("gitdir")).is_ok_and(|to| Path::new(to.trim()) == dotgit)
+        // Either way round may be relative (`worktree.useRelativePaths`).
+        std::fs::read_to_string(g.join("gitdir"))
+            .is_ok_and(|to| git::canon(&g.join(to.trim())) == git::canon(&dotgit))
     });
     if known {
         return Ok(None);
@@ -245,7 +298,11 @@ fn attach(path: &Path, tree: &Tree) -> Result<Option<String>, String> {
     };
     let all = tree.common.join("worktrees");
     std::fs::create_dir_all(&all).map_err(say)?;
-    let name = path
+    // Under its old name, which its `.git` still says: scripts and `git worktree` use it.
+    let was = git::dirs_from_dotgit_file(&dotgit).map(|(d, _)| d);
+    let name = was
+        .as_deref()
+        .unwrap_or(path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -270,7 +327,9 @@ fn attach(path: &Path, tree: &Tree) -> Result<Option<String>, String> {
 
 fn forget_record(tree: &Tree) {
     // Only ever inside our own folder, whatever the history says.
-    if records().is_ok_and(|r| tree.record.parent() == Some(r.as_path())) {
+    if tree.record.file_name().is_some()
+        && records().is_ok_and(|r| tree.record.parent() == Some(r.as_path()))
+    {
         let _ = std::fs::remove_dir_all(&tree.record);
     }
 }
@@ -280,7 +339,7 @@ pub fn tidy() {
     for m in batches().unwrap_or_default().iter().flat_map(|b| &b.moved) {
         if let Some(tree) = &m.trashed.tree
             && tree.record.exists()
-            && m.trashed.there() == There::No
+            && m.there() == There::No
         {
             forget_record(tree);
         }

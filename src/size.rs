@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn disk_usage(root: &Path) -> u64 {
     let mut seen = HashSet::new();
@@ -24,16 +24,25 @@ pub fn disk_usage(root: &Path) -> u64 {
 
 /// What deleting `root` gives back: like [`disk_usage`], but a hard-linked file counts only when every
 /// link to it is inside. pnpm and friends link packages from a store that keeps them.
-#[cfg(unix)]
 pub fn reclaimable(root: &Path) -> u64 {
+    measure(root).0
+}
+
+/// [`reclaimable`], and every `.git` under `root` seen on the way, but not its own.
+#[cfg(unix)]
+pub fn measure(root: &Path) -> (u64, Vec<PathBuf>) {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
     let mut links: HashMap<(u64, u64), u64> = HashMap::new();
     let mut total = 0u64;
+    let mut gits = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
+            if dir != root && e.file_name() == ".git" {
+                gits.push(e.path());
+            }
             let Ok(meta) = e.metadata() else { continue };
             if meta.is_dir() {
                 stack.push(e.path());
@@ -47,12 +56,31 @@ pub fn reclaimable(root: &Path) -> u64 {
             total += meta.blocks() * 512;
         }
     }
-    total
+    (total, gits)
 }
 
 #[cfg(not(unix))]
-pub fn reclaimable(root: &Path) -> u64 {
-    disk_usage(root)
+pub fn measure(root: &Path) -> (u64, Vec<PathBuf>) {
+    (disk_usage(root), gits_in(root))
+}
+
+/// Every `.git` under `root`, but its own. Links aren't followed, and nothing in a `.git` is read.
+pub fn gits_in(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if e.file_name() == ".git" {
+                if dir != root {
+                    found.push(e.path());
+                }
+            } else if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(e.path());
+            }
+        }
+    }
+    found
 }
 
 /// What deleting one file gives back: nothing while another name still holds it.

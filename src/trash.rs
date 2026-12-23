@@ -75,6 +75,8 @@ impl Trashed {
         match mark(at) {
             Ok(m) if self.mark.is_none() || m == self.mark => There::Yes,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => There::Unknown,
+            // The Trash itself isn't there: its disk isn't connected, which says nothing.
+            Err(_) if !at.parent().is_some_and(Path::is_dir) => There::Unknown,
             _ => There::No,
         }
     }
@@ -89,6 +91,9 @@ impl Trashed {
         match self.there() {
             There::Yes => Ok(at),
             There::No => Err("it's no longer in the Trash".into()),
+            There::Unknown if !at.parent().is_some_and(Path::is_dir) => {
+                Err("the Trash it's in isn't there now (a disk that isn't connected?)".into())
+            }
             There::Unknown => Err(
                 "the system won't open the Trash for this program (Full Disk Access allows it)"
                     .into(),
@@ -186,16 +191,23 @@ fn scatter(base: &Path, room: &Path, moved: &[PathBuf]) {
 /// Puts a folder back where it was. Refuses when something is there again.
 pub fn put_back(t: &Trashed) -> Result<(), String> {
     let at = t.found()?;
+    // Made again, it would be a folder with nothing but this in it, beside the project's new name.
+    // A worktree stands by itself, and some tools clear the empty folder around it.
+    if let (Some(_), Some(up)) = (&t.tree, t.from.parent()) {
+        std::fs::create_dir_all(up).map_err(|e| e.to_string())?;
+    }
+    if !t.from.parent().is_some_and(Path::is_dir) {
+        return Err("the folder it was in isn't there any more".into());
+    }
     if t.shape != Shape::Whole {
         return parts_back(t, at);
     }
     if t.from.exists() {
         return Err("there is a new folder in its place".into());
     }
-    if let Some(parent) = t.from.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let dates = trim::Dates::of(t.from.parent().unwrap_or(&t.from), std::iter::once(&t.from));
     std::fs::rename(at, &t.from).map_err(|e| e.to_string())?;
+    dates.restore();
     drop_note(at);
     Ok(())
 }
@@ -212,7 +224,11 @@ fn parts_back(t: &Trashed, at: &Path) -> Result<(), String> {
         return Err("its list was changed".into());
     }
     // A piece built again since is newer than ours; anything else there again is someone's.
-    if t.shape == Shape::Set && rel.iter().any(|p| t.from.join(p).exists()) {
+    if t.shape == Shape::Set
+        && rel
+            .iter()
+            .any(|p| t.from.join(p).exists() && at.join(p).exists())
+    {
         return Err("there is a new one in its place".into());
     }
     let _held = trim::lock(&t.from)?;

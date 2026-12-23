@@ -86,7 +86,7 @@ pub fn put_back(line: Line, moved: Vec<(String, Trashed)>, pretend: bool) {
             let r = if pretend {
                 Ok(None)
             } else {
-                history::put_back(&t)
+                history::put_back_one(&t)
             };
             line.say(News::Back(key, r));
         }

@@ -49,7 +49,12 @@ fn dirs(p: &Path) -> Vec<PathBuf> {
 
 /// `target/debug`, `target/<platform>/release`: where Cargo builds.
 fn profiles(target: &Path) -> Vec<PathBuf> {
-    let is = |p: &PathBuf| p.join(".fingerprint").is_dir() || p.join(".cargo-lock").is_file();
+    // With `build.build-dir` set, what's built is apart from what comes out, and only has the second lock.
+    let is = |p: &PathBuf| {
+        p.join(".fingerprint").is_dir()
+            || p.join(".cargo-lock").is_file()
+            || p.join(".cargo-build-lock").is_file()
+    };
     let (mut found, rest): (Vec<_>, Vec<_>) = dirs(target).into_iter().partition(is);
     found.extend(rest.iter().flat_map(|p| dirs(p)).filter(is));
     found
@@ -178,7 +183,7 @@ fn spread(units: &mut [Unit]) {
     }
 }
 
-/// The newest date in an incremental folder: the compiler writes a new one inside at each run.
+/// The newest date in a folder: a build writes something new right inside.
 fn session_ms(dir: &Path) -> i64 {
     fs::read_dir(dir)
         .into_iter()
@@ -188,6 +193,27 @@ fn session_ms(dir: &Path) -> i64 {
         .chain(mtime_ms(dir))
         .max()
         .unwrap_or(i64::MAX)
+}
+
+/// When Cargo last built anything there.
+pub fn newest(target: &Path) -> i64 {
+    let mut found = Vec::new();
+    for p in profiles(target) {
+        found.extend(dirs(&p.join("incremental")));
+        found.extend(dirs(&p.join(".fingerprint")));
+        let units = dirs(&p.join("build"));
+        found.extend(
+            units
+                .iter()
+                .flat_map(|u| dirs(u))
+                .map(|u| u.join("fingerprint")),
+        );
+    }
+    found.retain(|p| p.is_dir());
+    par_map(&found, |d| session_ms(d))
+        .into_iter()
+        .max()
+        .unwrap_or(0)
 }
 
 /// The pieces last used before `before`. The programs themselves (`target/release/app`) are never among

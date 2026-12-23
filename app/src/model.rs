@@ -183,16 +183,28 @@ impl Ui {
             }
             Err(e) => self.notice = Some(format!("Nothing can go until this is fixed. {e}")),
         }
-        if let Some(r) = self.options().roots.first() {
-            self.root.clone_from(r);
+        self.settle_root();
+    }
+
+    /// Where the settings say to look, unless the command line said.
+    fn settle_root(&mut self) {
+        if self.given || self.pretend {
+            return;
+        }
+        match self.cfg.roots() {
+            Ok(r) => self.root.clone_from(&r[0]),
+            Err(e) => self.notice = Some(format!("Can't look: {e}.")),
         }
     }
 
     pub fn options(&self) -> Options {
-        let mut o = Options::from(&self.cfg);
-        if self.given || o.roots.is_empty() {
-            o.roots = vec![worktrash::git::canon(&self.root)];
-        }
+        let roots = if self.given || self.cfg.folders.is_empty() {
+            vec![worktrash::git::canon(&self.root)]
+        } else {
+            // With none of them there, there is nothing to find; never look somewhere else instead.
+            self.cfg.roots().unwrap_or_default()
+        };
+        let mut o = Options::new(&self.cfg, roots);
         o.old_ms = self.old_ms();
         o
     }
@@ -229,31 +241,30 @@ impl Ui {
         if !same {
             if was.folders != c.folders {
                 self.given = false;
-                if let Some(r) = self.options().roots.first() {
-                    self.root.clone_from(r);
-                }
+                self.settle_root();
             }
             self.rescan();
         }
     }
 
-    /// Changes a setting, for the command line too. What can't be saved isn't changed.
+    /// Changes a setting, for the command line too, on top of what the file says now. What can't be saved
+    /// isn't changed.
     pub fn change(&mut self, f: impl FnOnce(&mut Config)) {
-        let mut new = self.cfg.clone();
-        f(&mut new);
-        if new == self.cfg {
-            return;
+        if self.pretend {
+            return f(&mut self.cfg);
         }
-        let saved = if self.pretend {
+        let saved = config::update(|c| {
+            let every = c.schedule.every;
+            f(c);
+            // The job first: settings must never say it runs when it doesn't.
+            if c.schedule.every != every {
+                worktrash::schedule::apply(c)?;
+            }
             Ok(())
-        } else if new.schedule.every == self.cfg.schedule.every {
-            config::save(&new)
-        } else {
-            worktrash::schedule::apply(&new).and_then(|()| config::save(&new))
-        };
+        });
         match saved {
-            Ok(()) => {
-                self.cfg = new;
+            Ok(c) => {
+                self.cfg = c;
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),

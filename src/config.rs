@@ -141,6 +141,10 @@ fn parse(text: &str) -> Result<Config, String> {
             if v.is_empty() || !p.is_absolute() {
                 return Err(bad("needs a whole path"));
             }
+            // `keep = ~/code/a # mine` would keep a folder that isn't there, and lose the one that is.
+            if v.contains(" #") || v.contains("\t#") {
+                return Err(bad("a comment goes on a line of its own"));
+            }
             Ok(p)
         };
         match key {
@@ -240,45 +244,110 @@ fn same(a: f64, b: f64) -> bool {
     (a - b).abs() < f64::EPSILON
 }
 
-pub fn save(c: &Config) -> Result<(), String> {
-    let old = read()?;
-    parse(&old)?; // a file we can't read whole isn't ours to rewrite
-    if c.keep
-        .iter()
-        .chain(&c.folders)
-        .any(|p| p.to_string_lossy().contains(['\n', '\r']))
-    {
-        return Err("a path with a line break can't be saved".into());
+fn save(c: &Config, old: &str) -> Result<(), String> {
+    for p in c.keep.iter().chain(&c.folders) {
+        let t = p.to_string_lossy();
+        if t.contains(['\n', '\r']) || t.contains(" #") || t.contains("\t#") || t.trim() != t {
+            return Err(format!(
+                "a path with a line break, ` #` or a space at its end can't be saved: {t:?}"
+            ));
+        }
     }
     let f = file()?;
     let f = std::fs::canonicalize(&f).unwrap_or(f); // a link into someone's dotfiles stays a link
-    let parent = f.parent().ok_or("no folder for the settings")?;
     let tmp = f.with_extension(format!("new-{}", std::process::id()));
-    std::fs::create_dir_all(parent)
-        .and_then(|()| std::fs::write(&tmp, rewrite(&old, c)))
+    std::fs::write(&tmp, rewrite(old, c))
         .and_then(|()| std::fs::rename(&tmp, &f))
         .map_err(|e| format!("can't save {}: {e}", f.display()))
 }
 
-/// Whether `path` is always kept: it's in a kept folder, or holds one.
+/// Changes the settings as they are on the disk now, one worktrash at a time: what another one saved
+/// meanwhile stays. `f` may refuse, and then nothing changes. Gives back the settings after it.
+pub fn update(f: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<Config, String> {
+    let dir = dir()?;
+    let say = |e: std::io::Error| format!("can't write in {}: {e}", dir.display());
+    std::fs::create_dir_all(&dir).map_err(say)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(say)?;
+    lock.lock().map_err(say)?;
+    let old = read()?;
+    let mut c = load()?;
+    let was = c.clone();
+    f(&mut c)?;
+    if c != was {
+        save(&c, &old)?;
+    }
+    Ok(c)
+}
+
+impl Config {
+    /// Where to look. An error when none of the folders is there; one of several may be on a disk that
+    /// isn't connected.
+    pub fn roots(&self) -> Result<Vec<PathBuf>, String> {
+        if self.folders.is_empty() {
+            let home = home().ok_or("no home folder: pass a path to scan")?;
+            return Ok(vec![git::canon(&home)]);
+        }
+        let there: Vec<_> = self
+            .folders
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
+        if there.is_empty() {
+            return Err("none of the folders in the settings is there".into());
+        }
+        Ok(there)
+    }
+
+    /// Kept paths that aren't there: a typo keeps nothing.
+    pub fn lost(&self) -> impl Iterator<Item = &PathBuf> {
+        self.keep.iter().filter(|p| !p.exists())
+    }
+}
+
+/// Whether `path` is always kept: it's in a kept folder, or holds one. Git may name a folder another way
+/// than the settings do (through a link, or in other capitals), so its real name counts too.
 pub fn keeps(keep: &[PathBuf], path: &Path) -> bool {
-    keep.iter()
-        .any(|k| path.starts_with(k) || k.starts_with(path))
+    let real = git::canon(path);
+    keep.iter().any(|k| {
+        [path, &real]
+            .iter()
+            .any(|p| p.starts_with(k) || k.starts_with(p))
+    })
 }
 
 /// Always keeps `path` from now on, or no longer. Returns whether anything changed.
 pub fn set_kept(path: &Path, on: bool) -> Result<bool, String> {
-    let mut c = load()?;
-    let had = c.keep.iter().any(|k| k == path);
-    if had == on {
-        return Ok(false);
-    }
-    if on {
-        c.keep.push(path.to_path_buf());
-    } else {
-        c.keep.retain(|k| k != path);
-    }
-    save(&c).map(|()| true)
+    let path = git::canon(path);
+    let mut changed = false;
+    update(|c| {
+        let had = c.keep.contains(&path);
+        changed = had != on;
+        c.keep.retain(|k| *k != path);
+        if on {
+            c.keep.push(path.clone());
+        }
+        Ok(())
+    })?;
+    Ok(changed)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a number of days, not of centuries"
+)]
+pub fn in_days(ms: i64) -> f64 {
+    ms as f64 / crate::policy::DAY_MS as f64
+}
+
+/// `30 days`, `1 day`, `1.5 days`.
+pub fn days(d: f64) -> String {
+    format!("{d} day{}", if same(d, 1.0) { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -313,6 +382,7 @@ mod tests {
             "shared = maybe",
             "schedule = hourly",
             "schedule-below = 101",
+            "keep = /a # mine",
         ] {
             assert!(parse(bad).is_err_and(|e| e.contains("line 1")), "{bad}");
         }

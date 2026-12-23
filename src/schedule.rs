@@ -1,13 +1,13 @@
 //! Cleaning up by itself. The system's own scheduler starts us (launchd, systemd or the Task Scheduler):
 //! nothing of ours keeps running in between.
 
+use std::io::Write as _;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::config::{self, Config, Every};
-use crate::policy::DAY_MS;
 use crate::sweep::{self, How, Item, Options};
 use crate::{history, now_ms, size};
 
@@ -234,7 +234,7 @@ fn remove() -> Result<(), String> {
 /// One run: what it did, in a sentence. None: the disk has room enough, so it didn't look.
 pub fn run() -> Result<Option<String>, String> {
     let c = config::load()?;
-    let o = Options::from(&c);
+    let o = Options::new(&c, c.roots()?);
     if c.schedule.below > 0
         && let Some((free, total)) = o.roots.first().and_then(|r| crate::disk(r))
         && u128::from(free) * 100 >= u128::from(total) * u128::from(c.schedule.below)
@@ -254,14 +254,14 @@ pub fn run() -> Result<Option<String>, String> {
         .cloned()
         .collect();
     let going = sweep::without_covered(going);
-    let days = old_ms / DAY_MS;
+    let days = config::days(c.schedule.old_days);
     if !c.schedule.clean {
         let bytes: u64 = going.iter().map(|i| i.bytes).sum();
         return Ok(Some(if going.is_empty() {
-            format!("Nothing unused for {days} days.")
+            format!("Nothing unused for {days}.")
         } else {
             format!(
-                "{} can go: {} unused for {days} days. Open worktrash to pick.",
+                "{} can go: {} unused for {days}. Open worktrash to pick.",
                 size::human(bytes),
                 folders(going.len())
             )
@@ -277,7 +277,7 @@ pub fn run() -> Result<Option<String>, String> {
         }
     }
     Ok(Some(if n == 0 {
-        format!("Nothing moved: nothing was unused for {days} days.")
+        format!("Nothing moved: nothing was unused for {days}.")
     } else {
         format!(
             "Moved {} to the Trash: {}. `worktrash undo` puts it back.",
@@ -297,7 +297,7 @@ pub fn run_and_tell() -> Result<(), String> {
     match &said {
         Ok(None) => {}
         Ok(Some(s)) => {
-            println!("{s}");
+            let _ = writeln!(std::io::stdout(), "{s}");
             if !s.starts_with("Nothing") {
                 notify(s);
             }

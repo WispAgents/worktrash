@@ -113,6 +113,7 @@ fn folder(p: &Path, rule: &'static Rule) -> Option<Folder> {
         bytes,
         used_ms: touched_ms,
         touched_ms,
+        holds: None,
     })
 }
 

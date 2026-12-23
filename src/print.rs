@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use worktrash::policy::{self, Standing};
 use worktrash::rules::Kind;
 use worktrash::sweep::{self, Can, Item, Report};
-use worktrash::{ago, size, tilde};
+use worktrash::{ago, config, size, tilde};
 
 /// Lines shown per kind before the rest is summed up.
 const TOP: usize = 12;
@@ -45,7 +45,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
         .filter(|r| r.standing == Standing::Gone)
         .count();
     if items.is_empty() && stale == 0 {
-        println!("nothing to clean up here.");
+        say!("nothing to clean up here.");
         return;
     }
     let going = sweep::without_covered(
@@ -56,7 +56,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
             .collect(),
     );
     let going_bytes: u64 = going.iter().map(|i| i.bytes).sum();
-    println!(
+    say!(
         "{}{} can go{}: {}, all of it can be made again.\n",
         c.bold,
         size::human(going_bytes),
@@ -73,7 +73,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
             continue;
         }
         let bytes = shown.iter().map(|i| i.bytes).sum();
-        println!(
+        say!(
             "{}{}{}  {}{}, {}{}",
             c.bold,
             kind.title(),
@@ -90,7 +90,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
         let rest = &shown[top.min(shown.len())..];
         if !rest.is_empty() {
             let bytes = rest.iter().map(|i| i.bytes).sum();
-            println!(
+            say!(
                 "  {}{:>7}  in {} smaller ones{}",
                 c.dim,
                 size::human(bytes),
@@ -98,7 +98,7 @@ pub fn list(report: &Report, all: bool, home: &str, now: i64, old_ms: i64, tty: 
                 c.off
             );
         }
-        println!();
+        say!();
     }
     footer(report, all, now, old_ms, stale, &c);
 }
@@ -113,7 +113,7 @@ fn line(i: &Item, home: &str, now: i64, old_ms: i64, c: &Ink) {
         ("", _) => i.back.clone(),
         (why, _) => why.to_string(),
     };
-    println!(
+    say!(
         "  {:>7}  {:>5}  {mark}  {:<30}  {}",
         size::human(i.bytes),
         ago(now - i.used_ms),
@@ -124,31 +124,31 @@ fn line(i: &Item, home: &str, now: i64, old_ms: i64, c: &Ink) {
 
 fn footer(report: &Report, all: bool, now: i64, old_ms: i64, stale: usize, c: &Ink) {
     let sum = |f: &dyn Fn(&Item) -> bool| {
-        report
-            .items
+        // What's in a kept folder, or the old parts of a build in use, is counted with it.
+        let of = report.items.iter().filter(|i| f(i)).cloned().collect();
+        sweep::without_covered(of)
             .iter()
-            .filter(|i| f(i))
             .fold((0usize, 0u64), |(n, b), i| (n + 1, b + i.bytes))
     };
     let recent = sum(&|i| i.can() != Can::Stay && i.bytes > 0 && !i.suggested(now, old_ms));
     let kept = sum(&|i| i.can() == Can::Stay);
     if recent.0 > 0 {
-        println!(
-            "{} more used in the last {} days ({}).",
+        say!(
+            "{} more used in the last {} ({}).",
             recent.0,
-            old_ms / policy::DAY_MS,
+            config::days(config::in_days(old_ms)),
             size::human(recent.1)
         );
     }
     if kept.0 > 0 {
-        println!(
+        say!(
             "{} kept: they hold work, are in use, belong to another tool, or you keep them ({}).",
             count(kept.0, "folder"),
             size::human(kept.1)
         );
     }
     if stale > 0 {
-        println!(
+        say!(
             "{} already gone from disk, still on record in git.",
             count(stale, "worktree")
         );
@@ -158,9 +158,10 @@ fn footer(report: &Report, all: bool, now: i64, old_ms: i64, stale: usize, c: &I
     } else {
         ""
     };
-    println!(
+    say!(
         "{}`worktrash` picks one by one   `worktrash --clean` moves them to the Trash{all_hint}{}",
-        c.dim, c.off
+        c.dim,
+        c.off
     );
 }
 
@@ -278,5 +279,5 @@ pub fn json(report: &Report, now: i64, old_ms: i64) {
         techs.join(","),
         trims.join(",")
     );
-    println!("{o}");
+    say!("{o}");
 }

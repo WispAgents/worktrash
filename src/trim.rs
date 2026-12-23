@@ -277,10 +277,8 @@ pub fn lock(target: &Path) -> Result<Vec<File>, String> {
             if !(n.starts_with(".cargo") && n.ends_with("lock")) {
                 continue;
             }
-            let f = File::options()
-                .read(true)
-                .write(true)
-                .open(e.path())
+            // Only read: root's build in a container left one we can't write.
+            let f = File::open(e.path())
                 .map_err(|e| format!("can't tell whether a build is running: {e}"))?;
             match f.try_lock() {
                 Ok(()) => held.push(f),

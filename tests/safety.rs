@@ -127,7 +127,7 @@ fn git_forgets_only_the_worktree_that_went() {
     git(&disk.join("b"), &["status"]);
     // One whose folder was deleted by hand, beside others that are there, is only a leftover.
     std::fs::remove_dir_all(disk.join("b")).expect("deleted");
-    assert!(p.ok(&["--clean", "--yes"]).contains("1 stale entry pruned"));
+    assert!(p.ok(&["--clean", "--yes"]).contains("1 record dropped"));
 }
 
 #[test]
@@ -234,12 +234,27 @@ fn an_agent_cannot_reach_past_the_settings() {
     ] {
         assert!(a.call("find", &args).is_err(), "{args}");
     }
-    let mine = a.call("find", &json!({"idle_days": 0, "paths": [repo]}));
-    assert_eq!(mine.expect("found")["items"][0]["can_go"], true);
+    // Named, its own worktree goes; one somebody else just made doesn't.
+    let other = p.code().join("other");
+    add_worktree(&repo, &other, "other");
+    let can = |v: serde_json::Value, p: &Path| {
+        let items = v["items"].as_array().expect("items").clone();
+        let of = items.iter().find(|i| i["path"] == json!(p));
+        of.expect("listed")["can_go"] == true
+    };
+    let named = |a: &mut Agent, p: &Path| {
+        a.call("find", &json!({"idle_days": 0, "paths": [p]}))
+            .expect("found")
+    };
+    assert!(can(named(&mut a, &wt), &wt) && !can(named(&mut a, &wt), &other));
+    assert!(!can(named(&mut a, &repo), &wt));
+    let no = a.call("trash", &json!({"ids": [other]}));
+    assert!(no.expect_err("stays").contains("in use"));
 
     // Kept, locked or used since it looked: it stays, and that's an error, not a success.
-    let found = a.call("find", &json!({"idle_days": 0.5, "paths": [repo]}));
-    let id = found.expect("found")["items"][0]["id"].clone();
+    let found = a.call("find", &json!({"idle_days": 0, "paths": [wt]}));
+    assert!(can(found.expect("found"), &wt));
+    let id = json!(wt);
     git(&repo, &["worktree", "lock", wt.to_str().expect("path")]);
     let no = a.call("trash", &json!({"ids": [id]})).expect_err("stays");
     assert!(no.contains("\"moved\":[]") && !no.contains("undo"), "{no}");
@@ -350,6 +365,9 @@ fn a_build_folder_apart_from_its_output_is_in_use_while_cargo_uses_it() {
     let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
     write(&dir.join("CACHEDIR.TAG"), tag);
     age(&p.code(), 40);
+    let f = dir.join("debug/.cargo-build-lock");
+    std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+        .expect("root's build");
     let lock = std::fs::File::open(dir.join("debug/.cargo-build-lock")).expect("lock");
     lock.lock().expect("locked");
     assert!(p.ok(&["--clean", "--yes"]).contains("a build is running"));
@@ -380,4 +398,86 @@ fn a_schedule_with_none_of_its_folders_there_says_so() {
     let (said, ok) = p.run(&["schedule", "run"]);
     assert!(!ok && said.contains("none of the folders"), "{said}");
     assert!(Agent::new(&p).call("find", &json!({})).is_err());
+}
+
+#[test]
+fn a_clone_in_a_worktree_goes_only_when_its_remote_has_it_all() {
+    let p = Place::new("clones");
+    let (repo, wt) = worktree(&p);
+    write(&repo.join(".git/info/exclude"), "ext/\n");
+    // Git may be told to hide new files; that's no reason to lose one.
+    write(
+        &p.home().join(".gitconfig"),
+        "[status]\n\tshowUntrackedFiles = no\n",
+    );
+    let from = p.root.join("from");
+    std::fs::create_dir_all(&from).expect("dirs");
+    git(&from, &["init", "-q", "-b", "main"]);
+    write(&from.join("a.txt"), "a");
+    commit(&from);
+    let from = from.to_str().expect("path");
+    let lib = wt.join("ext/lib");
+    let lib_s = lib.to_str().expect("path");
+    let clean = |why: &str| {
+        age(&p.code(), 3);
+        p.ok(&["--clean", "--yes"]);
+        assert!(lib.exists(), "{why}");
+        std::fs::remove_dir_all(&lib).expect("next");
+    };
+
+    git(&wt, &["clone", "-q", from, lib_s]);
+    write(&lib.join("new.txt"), "new");
+    clean("a new file");
+
+    std::fs::create_dir_all(&lib).expect("dirs");
+    git(&lib, &["init", "-q", "-b", "main"]);
+    write(&lib.join("a.txt"), "only here");
+    commit(&lib);
+    git(&lib, &["tag", "v1"]);
+    clean("a tag nobody has");
+
+    git(&wt, &["clone", "-q", "--bare", from, lib_s]);
+    clean("a bare repository someone may have pushed to");
+
+    git(&wt, &["clone", "-q", from, lib_s]);
+    let side = p.code().join("side");
+    git(
+        &lib,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            side.to_str().expect("path"),
+        ],
+    );
+    clean("it has a worktree elsewhere");
+
+    // What a tool leaves: a mirror, and a commit fetched by its hash.
+    git(&wt, &["clone", "-q", "--mirror", from, lib_s]);
+    let dep = wt.join("ext/dep");
+    std::fs::create_dir_all(&dep).expect("dirs");
+    git(&dep, &["init", "-q", "-b", "main"]);
+    git(&dep, &["remote", "add", "origin", from]);
+    git(&dep, &["fetch", "-q", "--depth", "1", "origin", "HEAD"]);
+    git(&dep, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    age(&p.code(), 3);
+    p.ok(&["--clean", "--yes"]);
+    assert!(!wt.exists(), "{}", p.ok(&["--list", "--all"]));
+}
+
+#[test]
+fn a_kept_worktree_that_is_away_stays_on_record() {
+    let p = Place::new("kept-away");
+    let (_, wt) = worktree(&p);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    write(&wt.join("only.txt"), "only");
+    commit(&wt);
+    p.ok(&["keep", wt.to_str().expect("path")]);
+    let aside = p.root.join("aside");
+    std::fs::rename(&wt, &aside).expect("aside");
+    p.ok(&["--clean", "--yes"]);
+    assert!(p.ok(&["keep"]).contains("nothing is there"));
+    std::fs::rename(&aside, &wt).expect("back");
+    git(&wt, &["status"]);
 }

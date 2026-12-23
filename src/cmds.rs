@@ -141,6 +141,13 @@ pub fn undo(n: Option<usize>) -> i32 {
 
 fn state(b: &Batch) -> String {
     let left = b.left();
+    let away = |m: &&Moved| {
+        let at = m.trashed.at.as_ref().and_then(|p| p.parent());
+        at.is_some_and(|p| !p.is_dir())
+    };
+    if left.iter().any(away) {
+        return "in a Trash that isn't there now".into();
+    }
     let unknown = left
         .iter()
         .any(|m| m.there() == There::Unknown && m.trashed.at.is_none());
@@ -200,7 +207,12 @@ fn kept() -> Done {
         say!("nothing is kept yet: `worktrash keep PATH`");
     }
     for p in &c.keep {
-        say!("{}", tilde(p, &home()));
+        let lost = if p.exists() {
+            ""
+        } else {
+            "  (nothing is there)"
+        };
+        say!("{}{lost}", tilde(p, &home()));
     }
     Ok(0)
 }

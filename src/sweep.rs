@@ -210,7 +210,7 @@ fn read_worktrees(
         .collect();
     let mut rows = par_map(&jobs, |(info, w)| {
         let mut row = worktrees::look(info, w, home, o.idle_ms, now);
-        row.kept = row.standing != Standing::Gone && config::keeps(&o.keep, &row.path);
+        row.kept = config::keeps(&o.keep, &row.path);
         if row.standing != Standing::Gone {
             add(from_worktree(&row, &info.targets, now));
         }

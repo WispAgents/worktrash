@@ -390,29 +390,62 @@ pub fn drop_record(common_dir: &Path, path: &Path) -> bool {
     !path.exists() && git_ok(&[&gd, "worktree", "remove", &path.display().to_string()])
 }
 
-/// Whether a clone holds anything its remotes don't: changes, commits or a stash. A tool's own clones
-/// (`deps/phoenix`, `.build/checkouts/…`) don't.
-fn clone_holds_work(root: &Path) -> bool {
+const WORK: &str = "a repository with work is in it";
+
+/// What a clone holds that its remotes don't: changes, commits, a stash or worktrees. A tool's own clones
+/// (`deps/phoenix`, `.build/checkouts/…`) hold nothing. What git can't tell counts too.
+fn clone_holds(dotgit: &Path) -> Option<&'static str> {
+    const UNREADABLE: Option<&str> = Some("a repository git can't read is in it");
+    let bare = dotgit.file_name().is_none_or(|n| n != ".git");
+    let root = if bare { dotgit } else { dotgit.parent()? };
     let root = root.display().to_string();
-    let empty = |args: &[&str]| {
+    let ask = |args: &[&str]| {
         let args: Vec<&str> = ["-C", &root].iter().chain(args).copied().collect();
-        git(&args).is_some_and(|o| o.is_empty())
+        git(&args)
     };
-    !(empty(&["status", "--porcelain", "--ignore-submodules=none"])
-        && empty(&[
-            "log",
-            "-1",
-            "--format=%H",
-            "HEAD",
-            "--branches",
-            "--not",
-            "--remotes",
-            "--tags",
-        ])
-        && empty(&["stash", "list"]))
+    if bare {
+        // A mirror is a copy; in any other one, what was pushed to it may be nowhere else.
+        let mirror = ask(&["config", "--get-regexp", r"^remote\..*\.mirror$"]);
+        return (!mirror.is_some_and(|m| m.trim_end().ends_with("true"))).then_some(WORK);
+    }
+    // Its own worktrees stop working without it.
+    if std::fs::read_dir(dotgit.join("worktrees")).is_ok_and(|mut d| d.next().is_some()) {
+        return Some(WORK);
+    }
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ];
+    let (Some(changes), Some(remotes), Some(branches)) = (
+        ask(&status),
+        ask(&["remote"]),
+        ask(&["branch", "--format=%(refname:short)"]),
+    ) else {
+        return UNREADABLE;
+    };
+    let mut log = vec!["log", "-1", "--format=%H", "HEAD", "--branches"];
+    log.extend(["--not", "--remotes"]);
+    if !remotes.is_empty() {
+        // Fetched by its hash, a commit is on no remote branch here.
+        if ask(&["rev-parse", "--verify", "--quiet", "FETCH_HEAD"]).is_some() {
+            log.push("FETCH_HEAD");
+        }
+        // A tool checks out a tag and makes no branch. On a branch, a tag may be nobody's but yours.
+        if branches.lines().all(|b| b.starts_with('(')) {
+            log.push("--tags");
+        }
+    }
+    let (Some(commits), Some(stash)) = (ask(&log), ask(&["stash", "list"])) else {
+        return UNREADABLE;
+    };
+    let nothing = changes.is_empty() && commits.is_empty() && stash.is_empty();
+    (!nothing).then_some(WORK)
 }
 
-/// What a folder would take along, from the `.git`s found in it: another worktree, or a clone with work.
+/// What a folder would take along, from the repositories found in it: another worktree, or a clone with
+/// work.
 pub fn nested(gits: &[PathBuf]) -> Option<&'static str> {
     gits.iter().find_map(|g| {
         // A submodule's `.git` is a file that names a folder in the outer repository's `modules`.
@@ -426,7 +459,7 @@ pub fn nested(gits: &[PathBuf]) -> Option<&'static str> {
             })
         };
         if g.is_dir() || submodule() {
-            return clone_holds_work(g.parent()?).then_some("a repository with work is in it");
+            return clone_holds(g);
         }
         Some("another worktree is in it")
     })

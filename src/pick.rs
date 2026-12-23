@@ -261,6 +261,8 @@ impl<'a> Picker<'a> {
         for (n, i) in self.items.iter().enumerate() {
             if let Some((picked, kept)) = c.marks.get(&i.key()) {
                 (self.picked[n], self.kept[n]) = (*picked, *kept);
+            } else if !c.marks.is_empty() {
+                self.picked[n] = false; // new here, and a filter may hide it
             }
         }
         self.filter.clone_from(&c.filter);
@@ -364,7 +366,7 @@ impl<'a> Picker<'a> {
             w,
             &[
                 (Style::Here, pointer(here)),
-                (Style::Bold, format!("{mark} {:<14}", k.title())),
+                (Style::Bold, format!("{mark} {:<16}", k.title())),
                 (
                     Style::Dim,
                     format!("{n} of {} picked, {}", of.len(), size::human(bytes)),
@@ -688,7 +690,11 @@ mod tests {
         p.leave(&mut c);
         let mut p = Picker::new(&all, NOW, 30 * DAY_MS, true);
         p.resume(&c);
-        assert_eq!(p.picked, [false, true, false, true], "a new one: as ever");
+        assert_eq!(
+            p.picked,
+            [false, true, false, false],
+            "what's new isn't picked"
+        );
         assert_eq!((p.filter.as_str(), p.at), ("b/", 1));
     }
 

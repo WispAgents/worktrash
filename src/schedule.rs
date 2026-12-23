@@ -297,9 +297,17 @@ pub fn run_and_tell() -> Result<(), String> {
     match &said {
         Ok(None) => {}
         Ok(Some(s)) => {
+            // A kept path that isn't there keeps nothing: a typo should show the first time.
+            let c = config::load()?;
+            let lost: Vec<_> = c.lost().map(|p| p.display().to_string()).collect();
+            let s = if lost.is_empty() {
+                s.clone()
+            } else {
+                format!("{s} You keep {}, but nothing is there.", lost.join(", "))
+            };
             let _ = writeln!(std::io::stdout(), "{s}");
             if !s.starts_with("Nothing") {
-                notify(s);
+                notify(&s);
             }
         }
         Err(e) => notify(&format!("The scheduled cleanup didn't run: {e}")),

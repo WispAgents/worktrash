@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use worktrash::config;
@@ -60,7 +60,7 @@ fn answer(line: &str, known: &mut Known) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "worktrash", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Finds what work left on disk and can be made again: finished git worktrees, dependencies, builds, caches. Call `find`, then `trash` with ids from it. Everything goes to the Trash and `undo` puts it back. To clean up after yourself, `find` with `paths` set to your repository and idle_days 0.",
+                "instructions": "Finds what work left on disk and can be made again: finished git worktrees, dependencies, builds, caches. Call `find`, then `trash` with ids from it. Everything goes to the Trash and `undo` puts it back. To clean up after yourself, `find` with `paths` set to your own worktree and idle_days 0.",
             })
         }
         Some("ping") => json!({}),
@@ -100,8 +100,8 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Folders to look in. Default: the user's own settings, or the home folder (slower)."},
                 "kinds": {"type": "array", "items": {"type": "string", "enum": kinds}, "description": "Default: all but shared. shared (package caches, simulators, emulators) only works when the user turned it on in the settings."},
-                "old_days": {"type": "number", "description": "`suggested` marks what nobody used for this long. Default 30."},
-                "idle_days": {"type": "number", "description": "Anything touched more recently is in use and can't go. Default 1. Less than the user's own setting only works together with `paths` in the repository you work in: for what you made yourself and are done with."},
+                "old_days": {"type": "number", "description": "`suggested` marks what nobody used for this long. Default: the user's setting (30 unless changed)."},
+                "idle_days": {"type": "number", "description": "Anything touched more recently is in use and can't go. Default: the user's setting (1 unless changed). Less than that needs `paths`, and counts only for the worktrees you name there and what's built in them: for what you made yourself and are done with."},
                 "limit": {"type": "integer", "minimum": 1, "description": "How many to list. Default 50."}
             }},
             "annotations": {"readOnlyHint": true}
@@ -140,6 +140,11 @@ fn unknown(tool: &str, args: &Value) -> Option<String> {
         .keys()
         .find(|k| has.get(k.as_str()).is_none())
         .cloned()
+}
+
+/// The checkout a path is in.
+fn checkout(p: &Path) -> Option<&Path> {
+    p.ancestors().find(|a| a.join(".git").exists())
 }
 
 /// Whether it's in a repository, and not one the whole home folder is.
@@ -185,7 +190,7 @@ fn find(a: &Value, known: &mut Known) -> Result<Value, String> {
     };
     let mut o = Options::new(&c, roots);
     if let Some(paths) = paths {
-        o.roots = paths.iter().map(|p| config::full(p)).collect();
+        o.roots = paths.iter().map(|p| git::canon(&config::full(p))).collect();
         if let Some(p) = o.roots.iter().find(|p| !p.is_absolute() || !p.is_dir()) {
             return Err(format!("not a whole path to a folder: {}", p.display()));
         }
@@ -209,13 +214,25 @@ fn find(a: &Value, known: &mut Known) -> Result<Value, String> {
         }
         o.idle_ms = idle;
     }
+    let theirs = days_ms(c.idle_days);
     let limit = match a["limit"].as_u64() {
         None if a["limit"].is_null() => 50,
         Some(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
         _ => return Err("limit must be a whole number from 1".into()),
     };
-    let r = sweep::sweep(&o, &|_| {});
+    let mut r = sweep::sweep(&o, &|_| {});
     let now = now_ms();
+    // Git lists every worktree of a repository, and another agent may just have made one.
+    let named: Vec<(&PathBuf, Option<&Path>)> = o.roots.iter().map(|p| (p, checkout(p))).collect();
+    for i in &mut r.items {
+        let own = named.iter().any(|(root, tree)| {
+            checkout(&i.path) == *tree && (i.kind == Kind::Worktree || i.path.starts_with(root))
+        });
+        if !own && i.can == Can::Go && !i.unused_for(now, theirs) {
+            i.can = Can::InUse;
+            i.why = "in use".into();
+        }
+    }
     let items: Vec<&Item> = r.items.iter().filter(|i| i.bytes > 0).collect();
     let free = sweep::without_covered(
         items
@@ -253,7 +270,12 @@ fn find(a: &Value, known: &mut Known) -> Result<Value, String> {
         "items": rows,
     });
     for i in items {
-        known.insert(i.key(), (i.clone(), o.idle_ms));
+        let idle = if i.unused_for(now, theirs) {
+            o.idle_ms.max(theirs)
+        } else {
+            o.idle_ms
+        };
+        known.insert(i.key(), (i.clone(), idle));
     }
     Ok(answer)
 }

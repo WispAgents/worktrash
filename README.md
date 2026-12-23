@@ -58,12 +58,13 @@ is optional: when it's installed and signed in, pull requests are read from GitH
 ```console
  47 GB picked, 24 of 33
 
-> [-] Builds         8 of 11 picked, 25 GB
+> [-] Builds           8 of 11 picked, 25 GB
     [x]   13 GB ■■■■■■■■   41d  Rust                       ~/code/engine/target
     [ ]  8.2 GB ■■■■■      12d  Rust                       ~/code/orbit/target
     [x]  6.1 GB ■■■■       95d  Xcode                      ~/code/shop-ios/DerivedData
    …
- space pick   a all   n none   o old ones   / find   enter move to Trash   q quit
+ space pick   a all   n none   o old ones   / find
+ enter move to Trash   K keep   u undo last   s show shared caches   q quit
 ```
 
 ```sh
@@ -132,7 +133,7 @@ claude mcp add worktrash -- worktrash mcp
 
 Any agent that speaks MCP can then `find` what can go, `trash` it, and `undo`. It can only move what `find` gave it, never
 what's in use, holds work or can't be put back, and it can't delete for good. To clean up after itself, it can count things
-as unused sooner than your settings do, but only inside the repository it names. Shared caches are out of its reach unless
+as unused sooner than your settings do, but only in the worktree it names. Shared caches are out of its reach unless
 your settings turn them on.
 
 ## What it finds

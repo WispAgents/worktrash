@@ -164,17 +164,31 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
         .cloned()
         .collect();
     let going = sweep::without_covered(going);
-    let stale = report
+    let gone = report
         .worktrees
         .iter()
         .any(|r| r.standing == Standing::Gone);
-    if going.is_empty() && !stale {
+    if going.is_empty() && !gone {
+        return;
+    }
+    if !args.yes && !std::io::stdin().is_terminal() {
+        fail(1, "not a terminal; pass --yes to remove without asking");
+    }
+    if going.is_empty() {
+        // Nothing but git's records of folders that are gone.
+        if stale(report).next().is_none() || args.yes || ask("drop those records from git") {
+            let n = prune_stale(report);
+            if n > 0 {
+                tell(
+                    args,
+                    &format!("{} dropped from git", print::count(n, "record")),
+                );
+            }
+            leftover(report, args);
+        }
         return;
     }
     if !args.yes {
-        if !std::io::stdin().is_terminal() {
-            fail(1, "not a terminal; pass --yes to remove without asking");
-        }
         let bytes = going.iter().map(|i| i.bytes).sum();
         let finals = going.iter().filter(|i| i.is_final()).count();
         if finals > 0 && !args.delete {
@@ -183,9 +197,8 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
                 print::count(finals, "simulator")
             );
         }
-        let _ = write!(
-            std::io::stdout(),
-            "{} {} ({})? [y/N] ",
+        let what = format!(
+            "{} {} ({})",
             if args.delete {
                 "delete for good"
             } else {
@@ -194,10 +207,7 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
             print::count(going.len(), "folder"),
             size::human(bytes)
         );
-        let _ = std::io::stdout().flush();
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        if !ask(&what) {
             say!("nothing removed.");
             return;
         }
@@ -205,17 +215,28 @@ fn clean(report: &Report, args: &Args, home: &str, now: i64, old_ms: i64) {
     remove_all(&going, report, args, home);
 }
 
+fn ask(what: &str) -> bool {
+    let _ = write!(std::io::stdout(), "{what}? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// Beside JSON, words go to the other output.
+fn tell(args: &Args, s: &str) {
+    if args.json {
+        warn!("{s}");
+    } else {
+        say!("{s}");
+    }
+}
+
 fn remove_all(items: &[Item], report: &Report, args: &Args, home: &str) {
     let how = if args.delete { How::Delete } else { How::Trash };
     let idle_ms = days_ms(args.idle_days);
     let batch = history::new_batch();
-    let say = |s: &str| {
-        if args.json {
-            warn!("{s}");
-        } else {
-            say!("{s}");
-        }
-    };
+    let say = |s: &str| tell(args, s);
     let (mut removed, mut bytes, mut branches) = (0usize, 0u64, 0usize);
     let mut trashed = 0;
     for i in &sweep::without_covered(items.to_vec()) {
@@ -232,17 +253,21 @@ fn remove_all(items: &[Item], report: &Report, args: &Args, home: &str) {
         }
     }
     let gone = prune_stale(report);
-    let mut line = format!(
-        "{} {} · {} {}",
-        if args.delete { "deleted" } else { "moved" },
-        print::count(removed, "folder"),
-        size::human(bytes),
-        if args.delete {
-            "freed"
-        } else {
-            "in the Trash (empty it to free the space; `worktrash undo` puts it back)"
-        }
-    );
+    let mut line = if removed == 0 {
+        "nothing removed".to_string()
+    } else {
+        format!(
+            "{} {} · {} {}",
+            if args.delete { "deleted" } else { "moved" },
+            print::count(removed, "folder"),
+            size::human(bytes),
+            if args.delete {
+                "freed"
+            } else {
+                "in the Trash (empty it to free the space; `worktrash undo` puts it back)"
+            }
+        )
+    };
     if gone > 0 {
         let _ = write!(
             line,
@@ -265,6 +290,7 @@ fn remove_all(items: &[Item], report: &Report, args: &Args, home: &str) {
         );
     }
     say(&line);
+    leftover(report, args);
 }
 
 /// Deletes a removed worktree's branch when the default branch already has all of it.
@@ -279,14 +305,35 @@ fn branch_gone(i: &Item) -> bool {
     policy::branch_goes(true, unique) && git::delete_branch(&r.common, b)
 }
 
-/// Worktrees whose folder was already gone: only git's record of them is left.
-fn prune_stale(report: &Report) -> usize {
-    let gone = report.worktrees.iter().filter(|r| {
-        // With its parent gone too, it may be on a disk that isn't connected.
+/// Worktrees whose folder is gone, so only git's record of them is left. With the folder around it gone
+/// too, it may be on a disk that isn't connected; and one you keep is kept, wherever it is.
+fn stale(report: &Report) -> impl Iterator<Item = &worktrash::worktrees::Row> {
+    report.worktrees.iter().filter(|r| {
         r.standing == Standing::Gone && !r.kept && r.path.parent().is_some_and(Path::is_dir)
-    });
-    gone.filter(|r| git::drop_record(&r.common, &r.path))
+    })
+}
+
+fn prune_stale(report: &Report) -> usize {
+    stale(report)
+        .filter(|r| git::drop_record(&r.common, &r.path))
         .count()
+}
+
+/// Says why git still has a record of a worktree that isn't there.
+fn leftover(report: &Report, args: &Args) {
+    let n = report.worktrees.iter().filter(|r| {
+        r.standing == Standing::Gone && !r.kept && !r.path.parent().is_some_and(Path::is_dir)
+    });
+    let n = n.count();
+    if n > 0 {
+        tell(
+            args,
+            &format!(
+                "{} left on record: the folder around it is gone too, maybe with a disk that isn't connected. If not, `git worktree prune` in its repository drops it",
+                print::count(n, "worktree")
+            ),
+        );
+    }
 }
 
 /// Opens the window, when the app is there: beside this binary, on PATH, or in Applications.

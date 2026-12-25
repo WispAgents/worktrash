@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- **Changed**: each bar on the app's ruler now shows all that its stop would pick, so the bars grow toward the recent
+  end. They used to show only what fell between one stop and the next, and counted folders in use.
+
 ## 0.3.0
 
 - **Old parts of builds you still use**: a Cargo `target` you use every day used to stay whole, however big. Now the

@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "worktrash"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "crossterm",
  "objc2-foundation",

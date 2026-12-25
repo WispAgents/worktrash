@@ -265,13 +265,13 @@ fn help(s: &Ui, e: &Entry, t: &Tile, bytes: u64) -> String {
     )
 }
 
-/// How much sits unused for how long. Drag across it: everything from there on is picked.
+/// How much each age would pick. Drag across it: everything from there on is picked.
 pub fn ruler(s: &Ui, look: &Look, w: f32) -> El {
-    let ages = s.ages();
-    let most = ages.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let reach = s.reach();
+    let most = reach.iter().copied().max().unwrap_or(0).max(1) as f32;
     let step = w / STOPS.len() as f32;
     let mut bars = row().key("ruler").w_full().h(50.0).items_end();
-    for (i, bytes) in ages.iter().enumerate() {
+    for (i, bytes) in reach.iter().enumerate() {
         let on = i >= s.stop;
         // Square roots: a 200 MB stop still shows next to a 20 GB one.
         let h = if *bytes == 0 {

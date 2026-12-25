@@ -480,24 +480,31 @@ impl Ui {
             .fold((0, 0), |(c, b), e| (c + 1, b + e.item.bytes))
     }
 
-    /// Bytes per ruler stop: what was last used between that stop and the next.
-    pub fn ages(&self) -> [u64; STOPS.len()] {
+    /// Bytes per ruler stop: all that picking the stop would pick. It only grows toward the recent end.
+    pub fn reach(&self) -> [u64; STOPS.len()] {
         let mut out = [0; STOPS.len()];
-        for e in self.all.iter().filter(|e| Self::here(e)) {
-            // A build's old parts have dates of their own, so the rest of it counts without them.
-            let apart: u64 = self
+        let goes = |e: &&Entry| e.at == At::Disk && e.item.can() == Can::Go;
+        for e in self.all.iter().filter(goes) {
+            let trim = e.item.kind == Kind::Trim;
+            // Old parts go with a build that is picked whole, and count once.
+            let whole: Vec<&Entry> = self
                 .all
                 .iter()
-                .filter(|t| t.item.kind == Kind::Trim && e.item.kind != Kind::Trim)
-                .filter(|t| t.at == At::Disk && t.item.path == e.item.path)
-                .flat_map(|t| t.item.ages())
-                .map(|(_, b)| b)
-                .sum();
-            for (used, bytes) in e.item.ages() {
-                let days = (self.now - used) / DAY_MS;
-                if let Some(i) = STOPS.iter().rposition(|(d, _)| days >= *d) {
-                    out[i] += bytes.saturating_sub(apart);
+                .filter(|o| trim && goes(o) && o.item.kind != Kind::Trim)
+                .filter(|o| e.item.path.starts_with(&o.item.path))
+                .collect();
+            let ages = e.item.ages();
+            for (sum, (days, _)) in out.iter_mut().zip(STOPS) {
+                let old = days * DAY_MS;
+                if whole.iter().any(|o| o.item.unused_for(self.now, old)) {
+                    continue;
                 }
+                *sum += ages
+                    .iter()
+                    // A piece goes when it's older than the stop, the rest from the stop on.
+                    .filter(|(used, _)| self.now - used >= old + i64::from(trim))
+                    .map(|(_, bytes)| bytes)
+                    .sum::<u64>();
             }
         }
         out

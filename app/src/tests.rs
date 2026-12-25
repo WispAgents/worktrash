@@ -71,6 +71,38 @@ fn it_opens_with_a_month_picked_and_the_ruler_changes_that() {
 }
 
 #[test]
+fn a_bar_says_what_picking_its_stop_picks() {
+    let mut rt = demo_window();
+    let bars = rt.state.reach();
+    assert!(bars[0] > bars[8] && bars.is_sorted_by(|a, b| a >= b));
+    for (stop, bytes) in bars.into_iter().enumerate() {
+        rt.state.set_stop(stop);
+        assert_eq!(rt.state.picked().1, bytes, "stop {stop}");
+        assert_eq!(rt.state.reach(), bars, "the ruler moves, the bars don't");
+    }
+    rt.state.drop_all();
+    assert_eq!(rt.state.reach(), bars, "nor do they follow single clicks");
+}
+
+/// A build old enough to go whole takes its old parts along: the bars count them once.
+#[test]
+fn a_bar_counts_old_parts_once() {
+    let mut rt = demo_window();
+    let now = rt.state.now;
+    let of = |e: &&mut crate::model::Entry| {
+        e.item.kind == Kind::Build && e.item.path.ends_with("harbor/target")
+    };
+    let whole = rt.state.all.iter_mut().find(of).expect("harbor");
+    whole.item.can = Can::Go;
+    whole.item.used_ms = now - 10 * 86_400_000;
+    let bars = rt.state.reach();
+    for (stop, bytes) in bars.into_iter().enumerate() {
+        rt.state.set_stop(stop);
+        assert_eq!(rt.state.picked().1, bytes, "stop {stop}");
+    }
+}
+
+#[test]
 fn select_all_leaves_what_is_in_use_and_clicks_again_to_none() {
     let mut rt = demo_window();
     click(&mut rt, "select-all");
